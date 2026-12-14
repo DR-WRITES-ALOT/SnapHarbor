@@ -16,6 +16,15 @@
 
 ---
 
+## Download and try it
+
+Get the Windows installer from [SnapHarbor v1.0.0](https://github.com/DR-WRITES-ALOT/SnapHarbor/releases/tag/v1.0.0).
+
+1. Unlock the Android phone, connect it by USB, and select **File transfer** on the phone.
+2. Open SnapHarbor, select the device, and choose the destination folder.
+3. Start with a small set of photos. Check the destination folder and the sync history after transfer.
+4. If the device disconnects, reconnect it in File transfer mode and check the destination and history before retrying.
+
 ## ✨ Features
 
 - **⚡ 1-Click Media Synchronization**: Seamlessly detect mobile devices (Android MTP, iOS), cameras, and SD cards / removable drives to back up photos and videos to local storage.
