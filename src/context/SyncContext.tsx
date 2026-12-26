@@ -23,6 +23,7 @@ interface SyncContextType {
   syncProgress: SyncProgressEvent | null;
   startSync: (selectedFiles?: DiscoveredMediaFile[]) => Promise<void>;
   refreshDevices: () => Promise<void>;
+  requestScan: () => void;
   refreshGallery: () => Promise<void>;
   toggleFavorite: (mediaId: number) => Promise<void>;
   unsyncMedia: (deviceId: string, remotePath: string, fileName: string) => Promise<void>;
@@ -60,6 +61,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [scanError, setScanError] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [scanRevision, setScanRevision] = useState(0);
+  const [scanDeviceId, setScanDeviceId] = useState<string>();
   const [manualSync, setManualSync] = useState(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgressEvent | null>(null);
   const isSyncing = manualSync || Boolean(syncProgress && !syncProgress.completed);
@@ -135,11 +137,18 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [loadDevices]);
 
+  const requestScan = useCallback(() => {
+    if (deviceId) {
+      setScanDeviceId(deviceId);
+      setScanRevision((revision) => revision + 1);
+    }
+  }, [deviceId]);
+
   useEffect(() => {
     let cancelled = false;
     setScanError(null);
     setScan(null);
-    if (!deviceId) {
+    if (!deviceId || scanDeviceId !== deviceId) {
       setIsScanning(false);
       return;
     }
@@ -152,7 +161,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!cancelled) setIsScanning(false);
     });
     return () => { cancelled = true; };
-  }, [deviceId, scanRevision, settings.destination_folder]);
+  }, [deviceId, scanDeviceId, scanRevision, settings.destination_folder]);
 
   const updateSetting = async (key: keyof AppSettings, value: string) => {
     try {
@@ -278,7 +287,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       settings, updateSetting, recentMedia, galleryMedia, galleryLoading, galleryError,
       scanSummary: scan?.deviceId === deviceId ? scan?.summary ?? null : null,
       scanError: deviceError ?? scanError, isScanning, isSyncing, syncProgress, startSync,
-      refreshDevices, refreshGallery, toggleFavorite, unsyncMedia, clearHistory,
+      refreshDevices, requestScan, refreshGallery, toggleFavorite, unsyncMedia, clearHistory,
       openDestinationFolder, toasts, addToast, dismissToast,
     }}>
       {children}

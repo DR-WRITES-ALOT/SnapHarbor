@@ -10,7 +10,7 @@ export function Dashboard({ onNavigateToSettings, onOpenLibrary }: {
 }) {
   const {
     devices, selectedDevice, setSelectedDevice, settings, scanSummary, scanError, isScanning,
-    isSyncing, syncProgress, startSync, refreshDevices, recentMedia, galleryMedia, addToast, unsyncMedia,
+    isSyncing, syncProgress, startSync, refreshDevices, requestScan, recentMedia, galleryMedia, addToast, unsyncMedia,
   } = useSync();
   const [choosing, setChoosing] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
@@ -24,6 +24,7 @@ export function Dashboard({ onNavigateToSettings, onOpenLibrary }: {
   }, [selectedDevice?.id, scanSummary]);
 
   useEffect(() => { if (!isSyncing) setStopping(false); }, [isSyncing]);
+  useEffect(() => { if (choosing) requestScan(); }, [choosing, requestScan]);
 
   const bytes = galleryMedia.reduce((total, item) => total + item.file_size_bytes, 0);
   const librarySize = bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
@@ -93,7 +94,7 @@ export function Dashboard({ onNavigateToSettings, onOpenLibrary }: {
         ) : (
           <div className="panel-actions">
             <button className="primary-button" disabled={!selectedDevice} onClick={() => startSync()}><Usb size={17} /> Back up device</button>
-            {files.length > 0 && <button className="secondary-button" onClick={() => setChoosing((value) => !value)} aria-expanded={choosing}>
+            {selectedDevice && <button className="secondary-button" onClick={() => setChoosing((value) => !value)} aria-expanded={choosing}>
               <Images size={17} /> {choosing ? "Hide file selection" : "Choose files"}
             </button>}
             {syncProgress?.completed && !syncProgress.error && syncProgress.total_files > 0 && <button className="quiet-button" onClick={onOpenLibrary}>View photos</button>}
@@ -103,7 +104,7 @@ export function Dashboard({ onNavigateToSettings, onOpenLibrary }: {
           <Check size={17} /> {syncProgress.copied.toLocaleString()} saved · {syncProgress.already_backed_up.toLocaleString()} already in the vault
         </p>}
       </section>
-      {choosing && selectedDevice && files.length > 0 && (
+      {choosing && selectedDevice && (
         <section className="panel">
           <div className="selection-heading">
             <h2>Choose photos and videos</h2>
@@ -127,7 +128,8 @@ export function Dashboard({ onNavigateToSettings, onOpenLibrary }: {
               </li>
             ))}
           </ul>
-          {matches.length === 0 && <p>No matching files.</p>}
+          {isScanning ? <p className="state-note"><LoaderCircle size={18} className="spin" /> Looking for photos and videos…</p>
+            : matches.length === 0 && <p className="state-note">{scanError ? "Check USB access and refresh the device." : "No matching photos or videos."}</p>}
           <div className="panel-actions">
             <button className="primary-button" disabled={!selectedPaths.size || isSyncing}
               onClick={backUpSelection}>Back up selected ({selectedPaths.size})</button>
