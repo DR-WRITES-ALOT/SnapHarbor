@@ -142,6 +142,7 @@ fn seed_default_settings(conn: &Connection) -> Result<()> {
 
     let defaults = [
         ("destination_folder", default_destination.as_str()),
+        ("theme", "system"),
         ("auto_sync_on_connect", "false"),
         ("auto_sync_interval_mins", "0"),
         ("min_battery_threshold", "20"),
@@ -528,6 +529,7 @@ mod tests {
             expected_size: Some(4),
             fingerprint: Some("date".into()),
             object_id: None,
+            persistent_id: None,
         };
         record_verified_file(&mut conn, "phone", root, &source, &saved).unwrap();
         source.source_path = "Download/second.jpg".into();

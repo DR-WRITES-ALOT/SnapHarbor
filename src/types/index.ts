@@ -22,18 +22,27 @@ export interface DiscoveredMediaFile {
   is_synced?: boolean;
 }
 
-export interface ScanSummary {
-  total_discovered: number;
-  total_bytes: number;
-  unsynced_count: number;
-  unsynced_bytes: number;
-  files: DiscoveredMediaFile[];
-  warning?: string;
+export type PendingReason = "new" | "changed" | "missing_copy" | "needs_check";
+
+export interface PendingMedia {
+  file: DiscoveredMediaFile;
+  reason: PendingReason;
+}
+
+export interface DeviceScanUpdate {
+  generation: number;
+  offset: number;
+  changes: ({ kind: "found" } & PendingMedia | { kind: "resolved"; path: string })[];
+  status: "idle" | "scanning" | "ready" | "error";
+  warning: string | null;
+  inspected: number;
+  saved: number;
 }
 
 export interface SyncProgressEvent {
   device_id: string;
   current_file: string;
+  source_path?: string;
   current_index: number;
   total_files: number;
   percent: number;
@@ -75,7 +84,10 @@ export interface StorageStats {
   last_sync_timestamp?: string;
 }
 
+export type ThemePreference = "system" | "light" | "dark";
+
 export interface AppSettings {
+  theme: ThemePreference;
   destination_folder: string;
   auto_sync_on_connect: string;
   auto_sync_interval_mins: string;

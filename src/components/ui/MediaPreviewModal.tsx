@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, ChevronLeft, ChevronRight, FolderOpen, ImageOff, LoaderCircle, Star, X, ZoomIn, ZoomOut } from "lucide-react";
+import { ArrowUpRight, ChevronLeft, ChevronRight, FolderOpen, ImageOff, LoaderCircle, RotateCcw, Star, X, ZoomIn, ZoomOut } from "lucide-react";
 import { useSync } from "../../context/SyncContext";
 import { tauriApi } from "../../services/tauriApi";
 import type { SyncedMediaItem } from "../../types";
@@ -17,7 +17,7 @@ export function MediaPreviewModal({ item, onClose, onPrevious, onNext }: ViewerP
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
   const [zoomed, setZoomed] = useState(false);
-  const { toggleFavorite, addToast } = useSync();
+  const { toggleFavorite, addToast, unsyncMedia, isSyncing } = useSync();
   const date = item.media_created_at ? new Date(item.media_created_at) : null;
   const name = fileName(item.local_path);
 
@@ -54,6 +54,8 @@ export function MediaPreviewModal({ item, onClose, onPrevious, onNext }: ViewerP
         <button className="icon-button" aria-label="Favorite" aria-pressed={item.is_favorite} onClick={() => toggleFavorite(item.id)}>
           <Star size={21} fill={item.is_favorite ? "currentColor" : "none"} />
         </button>
+        {item.remote_path && <button className="icon-button" title="Reset backup record" aria-label="Reset backup record"
+          disabled={isSyncing} onClick={() => unsyncMedia(item.device_id, item.remote_path!, name)}><RotateCcw size={19} /></button>}
         <button className="icon-button" title="Show in Explorer" aria-label="Show in Explorer" onClick={() => openOriginal(true)}><FolderOpen size={21} /></button>
         <button className="icon-button" title="Open original in Windows" aria-label="Open original in Windows" onClick={() => openOriginal(false)}><ArrowUpRight size={21} /></button>
       </header>

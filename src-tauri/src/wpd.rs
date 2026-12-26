@@ -27,7 +27,9 @@ mod platform {
     use windows::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
     };
-    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToFileTime};
+    use windows::Win32::System::Com::StructuredStorage::{
+        PropVariantClear, PropVariantToFileTime, PropVariantToStringAlloc, PROPVARIANT,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream,
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ,
@@ -205,7 +207,11 @@ mod platform {
             }
         }
 
-        pub fn scan(&self) -> Result<SourceScan, String> {
+        pub fn scan(
+            &self,
+            observe: &mut impl FnMut(&DiscoveredMediaFile),
+            cancelled: &impl Fn() -> bool,
+        ) -> Result<SourceScan, String> {
             let properties = unsafe { self.content.Properties() }.map_err(|e| e.to_string())?;
             let keys: IPortableDeviceKeyCollection = unsafe {
                 CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER)
@@ -227,7 +233,11 @@ mod platform {
             let mut pending = vec![("DEVICE".to_owned(), String::new())];
             let mut visited = HashSet::new();
             let mut found_storage = false;
-            while let Some((parent, path)) = pending.pop() {
+            'folders: while let Some((parent, path)) = pending.pop() {
+                if cancelled() {
+                    break;
+                }
+                let mut children = Vec::new();
                 let objects = match unsafe {
                     self.content.EnumObjects(
                         0,
@@ -254,6 +264,9 @@ mod platform {
                         break;
                     }
                     for id in ids.into_iter().take(count as usize) {
+                        if cancelled() {
+                            break 'folders;
+                        }
                         let id = id.map_err(|e| e.to_string())?;
                         if id.is_empty() || !visited.insert(id.clone()) {
                             continue;
@@ -285,7 +298,7 @@ mod platform {
                                 }
                             }
                             found_storage = true;
-                            pending.push((
+                            children.push((
                                 id,
                                 format!("{path}/{}", name.as_deref().unwrap_or("Storage")),
                             ));
@@ -306,11 +319,11 @@ mod platform {
                             .or_else(|| modified.clone());
                         let persistent_id = string_value(&values, &WPD_OBJECT_PERSISTENT_UNIQUE_ID);
                         let fingerprint = persistent_id.as_ref().and(size).and(modified);
-                        let source_path = match persistent_id {
+                        let source_path = match &persistent_id {
                             Some(persistent) => format!("{path}/{name}#{persistent}"),
                             None => format!("{path}/{name}#{id}"),
                         };
-                        scan.files.push(DiscoveredMediaFile {
+                        let file = DiscoveredMediaFile {
                             name,
                             source_path,
                             source_folder: path.trim_start_matches('/').to_owned(),
@@ -322,24 +335,114 @@ mod platform {
                             expected_size: size,
                             fingerprint,
                             object_id: Some(id),
-                        });
+                            persistent_id,
+                        };
+                        observe(&file);
+                        scan.files.push(file);
                     }
                 }
+                children.sort_by_key(|(_, path)| {
+                    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+                    match name.as_str() {
+                        "camera" | "dcim" | "download" | "downloads" => 2,
+                        "pictures" | "movies" | "whatsapp" | "whatsapp images"
+                        | "whatsapp video" => 1,
+                        _ => 0,
+                    }
+                });
+                pending.extend(children);
             }
-            if !found_storage && scan.files.is_empty() {
+            if !cancelled() && !found_storage && scan.files.is_empty() {
                 return Err("No storage is accessible. Unlock the device and select File transfer or Trust This Computer.".into());
             }
             Ok(scan)
         }
 
+        pub fn thumbnail_object(&self, file: &DiscoveredMediaFile) -> Option<String> {
+            if let Some(persistent) = &file.persistent_id {
+                if let Some(id) = self.resolve_persistent_id(persistent) {
+                    return Some(id);
+                }
+            }
+            let id = file.object_id.as_deref()?;
+            // Some phones cannot resolve persistent IDs. Validate the object in this session before using it.
+            let values = unsafe {
+                let keys: IPortableDeviceKeyCollection =
+                    CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER)
+                        .ok()?;
+                for key in [
+                    WPD_OBJECT_PERSISTENT_UNIQUE_ID,
+                    WPD_OBJECT_ORIGINAL_FILE_NAME,
+                    WPD_OBJECT_NAME,
+                    WPD_OBJECT_SIZE,
+                ] {
+                    keys.Add(&key).ok()?;
+                }
+                self.content
+                    .Properties()
+                    .ok()?
+                    .GetValues(&HSTRING::from(id), &keys)
+                    .ok()?
+            };
+            let valid = if let Some(persistent) = &file.persistent_id {
+                string_value(&values, &WPD_OBJECT_PERSISTENT_UNIQUE_ID).as_ref() == Some(persistent)
+            } else {
+                let name = string_value(&values, &WPD_OBJECT_ORIGINAL_FILE_NAME)
+                    .or_else(|| string_value(&values, &WPD_OBJECT_NAME));
+                name.as_deref() == Some(&file.name)
+                    && file.expected_size.is_some()
+                    && unsafe { values.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE) }.ok()
+                        == file.expected_size
+            };
+            valid.then(|| id.to_owned())
+        }
+
+        fn resolve_persistent_id(&self, id: &str) -> Option<String> {
+            unsafe {
+                let entries: IPortableDevicePropVariantCollection = CoCreateInstance(
+                    &PortableDevicePropVariantCollection,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                )
+                .ok()?;
+                let values: IPortableDeviceValues =
+                    CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER).ok()?;
+                values
+                    .SetStringValue(&WPD_OBJECT_PERSISTENT_UNIQUE_ID, &HSTRING::from(id))
+                    .ok()?;
+                let mut input = values.GetValue(&WPD_OBJECT_PERSISTENT_UNIQUE_ID).ok()?;
+                let added = entries.Add(&input);
+                let _ = PropVariantClear(&mut input);
+                added.ok()?;
+                let ids = self
+                    .content
+                    .GetObjectIDsFromPersistentUniqueIDs(&entries)
+                    .ok()?;
+                let mut value = PROPVARIANT::default();
+                // GetAt writes the value even though this binding declares a const pointer.
+                ids.GetAt(0, &raw mut value).ok()?;
+                let result = PropVariantToStringAlloc(&value).and_then(take_string);
+                let _ = PropVariantClear(&mut value);
+                result.ok().filter(|id| !id.is_empty())
+            }
+        }
+
+        pub fn thumbnail_reader(&self, id: &str) -> io::Result<Box<dyn Read>> {
+            self.resource_reader(id, &WPD_RESOURCE_THUMBNAIL)
+        }
+
         pub fn reader(&self, id: &str) -> io::Result<Box<dyn Read>> {
+            self.resource_reader(id, &WPD_RESOURCE_DEFAULT)
+        }
+
+        fn resource_reader(&self, id: &str, key: &PROPERTYKEY) -> io::Result<Box<dyn Read>> {
             let mut stream = None;
             let mut buffer_size = 0;
             unsafe {
                 self.content.Transfer().and_then(|resources| {
                     resources.GetStream(
                         &HSTRING::from(id),
-                        &WPD_RESOURCE_DEFAULT,
+                        key,
                         STGM_READ.0,
                         &mut buffer_size,
                         &mut stream,

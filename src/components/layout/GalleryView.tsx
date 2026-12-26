@@ -5,7 +5,7 @@ import type { SourceFolder, SyncedMediaItem } from "../../types";
 import { MediaPreviewModal } from "../ui/MediaPreviewModal";
 import { fileName, MediaThumbnail } from "../ui/MediaThumbnail";
 
-type View = "photos" | "folders" | "favorites";
+export type VaultView = "photos" | "folders" | "favorites";
 type Filter = "all" | "images" | "videos";
 const PAGE_SIZE = 84;
 
@@ -35,8 +35,10 @@ function Welcome({ onBackup }: { onBackup: () => void }) {
   );
 }
 
-export function GalleryView({ view, search, onBackup }: { view: View; search: string; onBackup: () => void }) {
-  const { galleryMedia, galleryLoading, galleryError, refreshGallery } = useSync();
+export function GalleryView({ view, onViewChange, search, onBackup }: {
+  view: VaultView; onViewChange: (view: VaultView) => void; search: string; onBackup: () => void;
+}) {
+  const { galleryMedia, galleryLoading, galleryError, refreshGallery, recentMedia } = useSync();
   const [filter, setFilter] = useState<Filter>("all");
   const [album, setAlbum] = useState<string>();
   const [previewId, setPreviewId] = useState<number>();
@@ -82,13 +84,18 @@ export function GalleryView({ view, search, onBackup }: { view: View; search: st
   const albumList = view === "folders" && !activeAlbum;
   const currentIndex = files.findIndex((item) => item.id === previewId);
   const heading = activeAlbum ? albumName(activeAlbum.source)
-    : view === "photos" ? "Photos" : view === "folders" ? "Phone folders" : "Favorites";
+    : view === "photos" ? "Vault" : view === "folders" ? "Vault folders" : "Favorites";
   const noItems = albumList ? !visibleAlbums.length : !files.length;
   const showWelcome = !galleryLoading && !galleryError && sorted.length === 0 && !query && view !== "favorites";
 
   return (
     <div className="library content-width">
-      {activeAlbum && <button className="quiet-button back-link" onClick={() => { setAlbum(undefined); setFilter("all"); setVisible(PAGE_SIZE); }}><ArrowLeft size={17} /> Phone folders</button>}
+      <nav className="vault-nav" aria-label="Vault views">
+        <button aria-current={view === "photos" ? "page" : undefined} onClick={() => onViewChange("photos")}><Images size={17} /> Timeline</button>
+        <button aria-current={view === "folders" ? "page" : undefined} onClick={() => onViewChange("folders")}><Folder size={17} /> Folders</button>
+        <button aria-current={view === "favorites" ? "page" : undefined} onClick={() => onViewChange("favorites")}><Star size={17} /> Favorites</button>
+      </nav>
+      {activeAlbum && <button className="quiet-button back-link" onClick={() => { setAlbum(undefined); setFilter("all"); setVisible(PAGE_SIZE); }}><ArrowLeft size={17} /> Vault folders</button>}
       <div className="page-heading">
         <div>
           <h1>{heading}</h1>
@@ -147,6 +154,13 @@ export function GalleryView({ view, search, onBackup }: { view: View; search: st
           {visible < files.length && <button className="secondary-button show-more" onClick={() => setVisible((count) => count + PAGE_SIZE)}>Show more</button>}
         </>
       )}
+      {view === "photos" && !query && recentMedia.length > 0 && <details className="panel recent-history">
+        <summary><Folder size={17} /> Recent backups</summary>
+        <ul className="file-list">
+          {recentMedia.map((item) => <li key={item.id}><span>{fileName(item.local_path)}</span>
+            <small>{new Date(item.synced_at.replace(" ", "T") + "Z").toLocaleDateString()}</small></li>)}
+        </ul>
+      </details>}
       {currentIndex >= 0 && <MediaPreviewModal key={previewId} item={files[currentIndex]} onClose={() => setPreviewId(undefined)}
         onPrevious={currentIndex > 0 ? () => setPreviewId(files[currentIndex - 1].id) : undefined}
         onNext={currentIndex + 1 < files.length ? () => setPreviewId(files[currentIndex + 1].id) : undefined} />}

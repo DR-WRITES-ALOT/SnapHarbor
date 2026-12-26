@@ -1,42 +1,36 @@
-import { Aperture, FolderOpen, Images, Settings2, Smartphone, Star } from "lucide-react";
+import { Aperture, Images, Settings2, Smartphone } from "lucide-react";
 import { useSync } from "../../context/SyncContext";
 
-export type NavTab = "photos" | "folders" | "favorites" | "backup" | "settings";
-
-const libraryLinks = [
-  { id: "photos", label: "Photos", icon: Images },
-  { id: "folders", label: "Phone folders", icon: FolderOpen },
-  { id: "favorites", label: "Favorites", icon: Star },
-] as const;
+export type NavTab = "vault" | "device" | "settings";
 
 export function Sidebar({ tab, onNavigate }: { tab: NavTab; onNavigate: (tab: NavTab) => void }) {
   const { devices, isSyncing } = useSync();
+  const connected = devices.length > 0;
 
   return (
     <aside className="rail">
-      <button className="brand" onClick={() => onNavigate("photos")} aria-label="SnapHarbor home">
+      <button className="brand" onClick={() => onNavigate("vault")} aria-label="SnapHarbor home">
         <span className="brand-mark"><Aperture size={23} strokeWidth={1.9} /></span>
         <span>SnapHarbor</span>
       </button>
-      <nav aria-label="Library" className="rail-links">
-        {libraryLinks.map(({ id, icon: Icon, label }) => (
-          <button key={id} onClick={() => onNavigate(id)} aria-current={tab === id ? "page" : undefined} title={label}>
-            <Icon size={19} strokeWidth={1.8} /><span>{label}</span>
-          </button>
-        ))}
+      <nav aria-label="Main views" className="rail-links main-nav">
+        <button aria-label="Device" onClick={() => onNavigate("device")} aria-current={tab === "device" ? "page" : undefined} title={connected ? `Device · ${devices.length} connected` : "Device"}>
+          <Smartphone size={19} strokeWidth={1.8} /><span className="nav-label">Device</span>
+          {connected && <span role="status" className="connection-badge" aria-label={`${devices.length} connected`}>{devices.length}</span>}
+        </button>
+        <button aria-label="Vault" onClick={() => onNavigate("vault")} aria-current={tab === "vault" ? "page" : undefined} title="Vault">
+          <Images size={19} strokeWidth={1.8} /><span className="nav-label">Vault</span>
+        </button>
       </nav>
-      <nav aria-label="Backup and settings" className="rail-links rail-bottom">
-        <button onClick={() => onNavigate("backup")} aria-current={tab === "backup" ? "page" : undefined} title="Device backup">
-          <Smartphone size={19} strokeWidth={1.8} /><span>Device backup</span>
+      <div className="rail-links rail-bottom">
+        <button aria-label="Settings" onClick={() => onNavigate("settings")} aria-current={tab === "settings" ? "page" : undefined} title="Settings">
+          <Settings2 size={19} strokeWidth={1.8} /><span className="nav-label">Settings</span>
         </button>
-        <button onClick={() => onNavigate("settings")} aria-current={tab === "settings" ? "page" : undefined} title="Settings">
-          <Settings2 size={19} strokeWidth={1.8} /><span>Settings</span>
-        </button>
-        <div className="rail-status" title={isSyncing ? "Backup in progress" : devices.length ? "USB device connected" : "No USB device connected"}>
-          <span className={devices.length ? "status-dot connected" : "status-dot"} />
-          <span>{isSyncing ? "Backing up…" : devices.length ? "USB connected" : "Waiting for USB"}</span>
+        <div className="rail-status" title={isSyncing ? "Backup in progress" : connected ? "USB device connected" : "No USB device connected"}>
+          <span className={connected ? "status-dot connected" : "status-dot"} />
+          <span>{isSyncing ? "Backing up…" : connected ? "USB connected" : "Waiting for USB"}</span>
         </div>
-      </nav>
+      </div>
     </aside>
   );
 }

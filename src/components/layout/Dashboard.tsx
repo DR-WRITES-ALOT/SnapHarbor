@@ -1,75 +1,124 @@
-import { Check, ChevronDown, CircleAlert, FolderOpen, HardDrive, Images, LoaderCircle, RefreshCw, Smartphone, Usb, Video } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ArrowLeft, Check, ChevronDown, CircleAlert, Folder, HardDrive, LoaderCircle, RefreshCw, Smartphone, Usb } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { useSync } from "../../context/SyncContext";
 import { tauriApi } from "../../services/tauriApi";
-import { fileName } from "../ui/MediaThumbnail";
+import type { PendingMedia, PendingReason } from "../../types";
+import { DeviceThumbnail, DeviceThumbnailQueue } from "../ui/DeviceThumbnail";
+import { useDeviceLibrary } from "./useDeviceLibrary";
 
-export function Dashboard({ onNavigateToSettings, onOpenLibrary }: {
-  onNavigateToSettings: () => void;
-  onOpenLibrary: () => void;
-}) {
+const PAGE_SIZE = 60;
+const DATE_LABEL = new Intl.DateTimeFormat(undefined, { dateStyle: "full" });
+const REASON: Record<PendingReason, string> = {
+  new: "New", changed: "Changed", missing_copy: "Vault copy missing", needs_check: "Needs verification",
+};
+
+function itemTime(item: PendingMedia) {
+  return item.file.created_at ? Date.parse(item.file.created_at) || 0 : 0;
+}
+
+function folderName(path: string) {
+  return path.split("/").pop() || "Device root";
+}
+
+type Props = { search: string; onNavigateToSettings: () => void };
+
+export function Dashboard(props: Props) {
+  const { selectedDevice } = useSync();
+  return <DeviceView key={selectedDevice?.id ?? "disconnected"} {...props} />;
+}
+
+function DeviceView({ search, onNavigateToSettings }: Props) {
   const {
-    devices, selectedDevice, setSelectedDevice, settings, scanSummary, scanError, isScanning,
-    isSyncing, syncProgress, startSync, refreshDevices, requestScan, recentMedia, galleryMedia, addToast, unsyncMedia,
+    devices, selectedDevice, setSelectedDevice, settings, deviceError,
+    isSyncing, syncProgress, startSync, refreshDevices, addToast,
   } = useSync();
-  const [choosing, setChoosing] = useState(false);
-  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
-  const [filter, setFilter] = useState("");
-  const [limit, setLimit] = useState(80);
+  const { scan, error, requestRefresh } = useDeviceLibrary(selectedDevice?.id);
+  const [folder, setFolder] = useState<string>();
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [visible, setVisible] = useState(PAGE_SIZE);
   const [stopping, setStopping] = useState(false);
-
-  useEffect(() => {
-    setSelectedPaths(new Set());
-    setLimit(80);
-  }, [selectedDevice?.id, scanSummary]);
+  const [filter, setFilter] = useState<"all" | "images" | "videos">("all");
+  const generation = scan?.generation ?? 0;
+  const thumbnails = useMemo(() =>
+    new DeviceThumbnailQueue(selectedDevice?.id ?? "", generation), [selectedDevice?.id, generation]);
+  const activeProgress = syncProgress?.device_id === selectedDevice?.id ? syncProgress : null;
+  const isScanning = Boolean(selectedDevice && (!scan || scan.status === "scanning" || scan.status === "idle"));
+  const pending = useMemo(() => {
+    const files = [...(scan?.files.values() ?? [])];
+    const checking = files.filter((item) => item.reason === "needs_check").length;
+    return { files, checking, confirmed: files.length - checking };
+  }, [scan?.files]);
+  const folders = useMemo(() => {
+    const grouped = new Map<string, PendingMedia[]>();
+    const query = search.trim().toLocaleLowerCase();
+    for (const item of pending.files) {
+      const { source_folder: path, name, is_video: video } = item.file;
+      if (query && !`${path}/${name}`.toLocaleLowerCase().includes(query)) continue;
+      if ((filter === "images" && video) || (filter === "videos" && !video)) continue;
+      const items = grouped.get(path);
+      if (items) items.push(item);
+      else grouped.set(path, [item]);
+    }
+    return grouped;
+  }, [pending.files, search, filter]);
+  const folderList = useMemo(() => [...folders.entries()].sort(([a], [b]) => folderName(a).localeCompare(folderName(b)) || a.localeCompare(b)), [folders]);
+  const inFolder = useMemo(() => folder === undefined ? [] : [...(folders.get(folder) ?? [])].sort(
+    (a, b) => itemTime(b) - itemTime(a) || a.file.name.localeCompare(b.file.name),
+  ), [folder, folders]);
+  const dates = new Map<string, PendingMedia[]>();
+  for (const item of inFolder.slice(0, visible)) {
+    const time = itemTime(item);
+    const day = time ? DATE_LABEL.format(time) : "Unknown date";
+    const group = dates.get(day);
+    if (group) group.push(item);
+    else dates.set(day, [item]);
+  }
+  const selection = pending.files.filter(({ file }) => selected.has(file.source_path));
+  const warning = activeProgress?.error || deviceError || error || scan?.warning;
 
   useEffect(() => { if (!isSyncing) setStopping(false); }, [isSyncing]);
-  useEffect(() => { if (choosing) requestScan(); }, [choosing, requestScan]);
+  useEffect(() => { setVisible(PAGE_SIZE); }, [folder, search, filter]);
 
-  const bytes = galleryMedia.reduce((total, item) => total + item.file_size_bytes, 0);
-  const librarySize = bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  const files = scanSummary?.files ?? [];
-  const query = filter.trim().toLocaleLowerCase();
-  const matches = files.filter((file) => !query || `${file.source_folder}/${file.name}`.toLocaleLowerCase().includes(query));
-  const warning = syncProgress?.error || scanError || scanSummary?.warning;
-
-  function backUpSelection() {
-    const selected = files.filter((file) => selectedPaths.has(file.source_path));
-    if (selected.length > 0) void startSync(selected);
+  function toggle(path: string) {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
   }
 
   function stopBackup() {
     setStopping(true);
-    tauriApi.cancelSync().catch((error) => {
+    tauriApi.cancelSync().catch((failure) => {
       setStopping(false);
-      addToast("Could not stop backup", String(error), "error");
+      addToast("Could not stop backup", String(failure), "error");
     });
   }
 
   return (
-    <div className="content-width settings-width">
+    <div className="content-width device-content">
       <div className="page-heading">
-        <div><h1>Device backup</h1><p>Copy your phone’s photos and videos to this PC.</p></div>
-        <button className="secondary-button" onClick={refreshDevices} disabled={isSyncing}><RefreshCw size={16} /> Refresh devices</button>
+        <div><h1>Device</h1><p>{selectedDevice?.name ?? "Connect a phone to see what needs backing up."}</p></div>
+        <button className="secondary-button" onClick={async () => { await refreshDevices(); if (selectedDevice) requestRefresh(); }}
+          disabled={isSyncing}><RefreshCw size={16} /> Refresh</button>
       </div>
       <section className="panel device-panel">
         <div className="panel-heading">
           <span className="tile-icon"><Smartphone size={24} strokeWidth={1.7} /></span>
           <div>
-            <h2>{selectedDevice ? selectedDevice.name : "Connect your phone"}</h2>
-            <p>{selectedDevice
-              ? isScanning ? "Looking for photos and videos…" : scanSummary ? `${scanSummary.total_discovered.toLocaleString()} photos and videos found` : "USB connected"
+            <h2>{selectedDevice?.name ?? "Connect your phone"}</h2>
+            <p>{selectedDevice ? scan?.status === "error" ? "USB connected · scan unavailable"
+              : isScanning ? "Scanning phone folders…" : "USB connected"
               : "Unlock your phone and plug it in with a USB data cable."}</p>
           </div>
           {devices.length > 1 && <label className="device-select">
-            <select aria-label="Choose connected device" value={selectedDevice?.id} disabled={isSyncing}
-              onChange={(event) => {
-                const device = devices.find((entry) => entry.id === event.target.value);
-                if (device) setSelectedDevice(device);
-              }}>
+            <select aria-label="Choose connected device" value={selectedDevice?.id} disabled={isSyncing} onChange={(event) => {
+              const device = devices.find((entry) => entry.id === event.target.value);
+              if (device) setSelectedDevice(device);
+            }}>
               {devices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}
-            </select>
-            <ChevronDown size={15} />
+            </select><ChevronDown size={15} />
           </label>}
         </div>
         {!selectedDevice && <div className="connection-help">
@@ -79,68 +128,84 @@ export function Dashboard({ onNavigateToSettings, onOpenLibrary }: {
         <div className="destination-row">
           <HardDrive size={19} />
           <div><span>Backup folder</span><strong>{settings.destination_folder || "Choose a folder in Settings"}</strong></div>
-          {bytes > 0 && <small>{librarySize} in library</small>}
           <button className="quiet-button" onClick={onNavigateToSettings}>Change</button>
         </div>
         {warning && <p className="inline-warning" role="alert"><CircleAlert size={19} /> {warning}</p>}
         {isSyncing ? (
           <div className="backup-progress" role="status">
-            <div><LoaderCircle className="spin" size={19} /><strong>{syncProgress?.status || "Preparing backup…"}</strong>
-              <span>{syncProgress?.percent ?? 0}%</span></div>
-            <progress value={syncProgress?.percent ?? 0} max={100} />
-            {syncProgress?.current_file && <p>{syncProgress.current_file}</p>}
+            <div><LoaderCircle className="spin" size={19} />
+              <strong>{activeProgress?.status ?? "Backup in progress"}</strong><span>{activeProgress?.percent ?? 0}%</span></div>
+            <progress value={activeProgress?.percent ?? 0} max={100} />
+            {activeProgress?.current_file && <p>{activeProgress.current_file}</p>}
             <button className="secondary-button" onClick={stopBackup} disabled={stopping}>{stopping ? "Stopping…" : "Stop backup"}</button>
           </div>
-        ) : (
+        ) : selectedDevice && (
           <div className="panel-actions">
-            <button className="primary-button" disabled={!selectedDevice} onClick={() => startSync()}><Usb size={17} /> Back up device</button>
-            {selectedDevice && <button className="secondary-button" onClick={() => setChoosing((value) => !value)} aria-expanded={choosing}>
-              <Images size={17} /> {choosing ? "Hide file selection" : "Choose files"}
-            </button>}
-            {syncProgress?.completed && !syncProgress.error && syncProgress.total_files > 0 && <button className="quiet-button" onClick={onOpenLibrary}>View photos</button>}
+            <button className="primary-button" onClick={() => startSync()}><Usb size={17} /> Back up device</button>
+            {selection.length > 0 && <>
+              <button className="secondary-button" onClick={() => startSync(selection.map(({ file }) => file))}>
+                Back up selected ({selection.length})
+              </button>
+              <button className="quiet-button" onClick={() => setSelected(new Set())}>Clear selection</button>
+            </>}
           </div>
         )}
-        {syncProgress?.completed && !syncProgress.error && syncProgress.total_files > 0 && <p className="backup-result" role="status">
-          <Check size={17} /> {syncProgress.copied.toLocaleString()} saved · {syncProgress.already_backed_up.toLocaleString()} already in the vault
-        </p>}
+        {selectedDevice && Boolean(scan?.saved) && <p className="backup-result" role="status"><Check size={17} /> {scan?.saved.toLocaleString()} saved this session</p>}
       </section>
-      {choosing && selectedDevice && (
-        <section className="panel">
-          <div className="selection-heading">
-            <h2>Choose photos and videos</h2>
-            <input className="text-input" type="search" aria-label="Filter phone files" placeholder="Search files or folders"
-              value={filter} onChange={(event) => { setFilter(event.target.value); setLimit(80); }} />
+      {selectedDevice && (
+        <section aria-labelledby="pending-heading" className="device-library">
+          {folder !== undefined && <button className="quiet-button back-link" onClick={() => setFolder(undefined)}><ArrowLeft size={17} /> All phone folders</button>}
+          <div className="page-heading">
+            <div>
+              <h2 id="pending-heading">{folder === undefined ? "Out of sync" : folderName(folder)}</h2>
+              {folder !== undefined && <p>{folder || "Device root"}</p>}
+              <p className="discovery-count" role="status">
+                {isScanning && <LoaderCircle size={14} className="spin" />}
+                {folder === undefined
+                  ? `${pending.confirmed.toLocaleString()} pending${isScanning ? " found so far" : ""}${pending.checking ? ` · ${pending.checking.toLocaleString()} need verification` : ""}`
+                  : `${inFolder.length.toLocaleString()} ${inFolder.length === 1 ? "item" : "items"}${isScanning ? " found so far" : ""}`}
+              </p>
+            </div>
+            {pending.files.length > 0 && <div className="filter-row" aria-label="Filter device media">
+              <button aria-pressed={filter === "all"} onClick={() => setFilter("all")}>All</button>
+              <button aria-pressed={filter === "images"} onClick={() => setFilter("images")}>Images</button>
+              <button aria-pressed={filter === "videos"} onClick={() => setFilter("videos")}>Videos</button>
+            </div>}
           </div>
-          <ul className="file-list">
-            {matches.slice(0, limit).map((file) => (
-              <li key={file.source_path}>
-                <label>
-                  <input type="checkbox" checked={selectedPaths.has(file.source_path)} disabled={isSyncing} onChange={() => setSelectedPaths((old) => {
-                    const next = new Set(old);
-                    if (next.has(file.source_path)) next.delete(file.source_path); else next.add(file.source_path);
-                    return next;
-                  })} />
-                  {file.is_video ? <Video size={18} /> : <Images size={18} />}
-                  <span><strong>{file.name}</strong><small>{file.source_folder || "Device root"}</small></span>
-                </label>
-                {file.is_synced && <button className="quiet-button" title="Reset backup record" disabled={isSyncing}
-                  onClick={() => unsyncMedia(selectedDevice.id, file.source_path, file.name)}>Reset record</button>}
-              </li>
-            ))}
-          </ul>
-          {isScanning ? <p className="state-note"><LoaderCircle size={18} className="spin" /> Looking for photos and videos…</p>
-            : matches.length === 0 && <p className="state-note">{scanError ? "Check USB access and refresh the device." : "No matching photos or videos."}</p>}
-          <div className="panel-actions">
-            <button className="primary-button" disabled={!selectedPaths.size || isSyncing}
-              onClick={backUpSelection}>Back up selected ({selectedPaths.size})</button>
-            {limit < matches.length && <button className="secondary-button" onClick={() => setLimit((value) => value + 80)}>Show more files</button>}
-          </div>
+          {folder === undefined ? (
+            folderList.length > 0 ? <div className="device-folder-grid">
+              {folderList.map(([path, files]) => <button className="device-folder-card" key={path} onClick={() => setFolder(path)}>
+                <span className="tile-icon"><Folder size={22} strokeWidth={1.7} /></span>
+                <span className="device-folder-label"><strong>{folderName(path)}</strong><small>{path || "Device root"}</small></span>
+                <span className="folder-count" aria-label={`${files.length} items`}>{files.length.toLocaleString()}</span>
+              </button>)}
+            </div> : <div className="empty-state"><h2>{isScanning ? "Waiting for the first results" : warning ? "No visible media to show" : search.trim() ? "No matching media" : "You’re up to date"}</h2></div>
+          ) : (
+            <>
+              {[...dates].map(([day, items]) => <section key={day} className="date-section" aria-label={day}>
+                <h3>{day}</h3>
+                <div className="device-photo-grid">
+                  {items.map(({ file, reason }) => {
+                    const picking = selected.has(file.source_path);
+                    const saving = isSyncing && activeProgress?.source_path === file.source_path;
+                    return <button type="button" key={file.source_path} className="device-file" aria-pressed={picking}
+                      aria-label={`Select ${file.name}`} onClick={() => toggle(file.source_path)} disabled={isSyncing}>
+                      <span className="device-file-image">
+                        <DeviceThumbnail file={file} queue={thumbnails} />
+                        <span className="selection-mark">{picking && <Check size={15} />}</span>
+                      </span>
+                      <strong title={file.name}>{file.name}</strong>
+                      <small>{saving ? "Backing up…" : REASON[reason]}</small>
+                    </button>;
+                  })}
+                </div>
+              </section>)}
+              {inFolder.length === 0 && <p className="state-note">{isScanning ? "Waiting for more items…" : "No pending media in this folder matches your view."}</p>}
+              {inFolder.length > visible && <button className="secondary-button show-more" onClick={() => setVisible((count) => count + PAGE_SIZE)}>Show more</button>}
+            </>
+          )}
         </section>
       )}
-      {recentMedia.length > 0 && <details className="panel recent-history">
-        <summary><FolderOpen size={19} /> Recent backups</summary>
-        <ul className="file-list">{recentMedia.map((item) => <li key={item.id}><span>{fileName(item.local_path)}</span><small>{new Date(item.synced_at.replace(" ", "T") + "Z").toLocaleDateString()}</small></li>)}</ul>
-      </details>}
     </div>
   );
 }

@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 @theme {
-  --color-base: #fbfbff;
-  --color-content-primary: #17182b;
-  --color-content-secondary: #5b5d73;
+  --color-base: var(--surface);
+  --color-content-primary: var(--ink);
+  --color-content-secondary: var(--muted);
   --color-content-accent: #4b48ab;
 }
 
@@ -11,6 +11,18 @@
   color-scheme: light;
   --surface: #fbfbff;
   --rail: #f2f2fa;
+  --panel: #fff;
+  --inset: #eeeef9;
+  --hover: #ebebf8;
+  --link: #423c9c;
+  --button: #4b48ab;
+  --button-hover: #373487;
+  --scroll: #c9c9dd;
+  --focus: #7770c6;
+  --success: #1d694b;
+  --badge-bg: #d9f0e4;
+  --danger: #982e3e;
+  --warn: #935815;
   --ink: #191a30;
   --muted: #585a71;
   --border: #e3e3ef;
@@ -22,8 +34,31 @@
   background: var(--surface);
 }
 
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface: #15151f;
+  --rail: #1c1b28;
+  --panel: #202031;
+  --inset: #27263a;
+  --hover: #302e46;
+  --ink: #f2f0fb;
+  --muted: #b7b4cc;
+  --border: #39374e;
+  --accent: #b8b1ff;
+  --accent-soft: #343057;
+  --link: #c5beff;
+  --button: #6258bc;
+  --button-hover: #5048a1;
+  --scroll: #595774;
+  --focus: #a19aef;
+  --success: #8ddbb9;
+  --badge-bg: #29483e;
+  --danger: #f5a6ae;
+  --warn: #f1c78f;
+}
+
 html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: .52; }
-:where(button, input, select, summary):focus-visible { outline: 2px solid #6a64d9; outline-offset: 3px; }
-::selection { background: #dcdbff; color: #25245e; }
+:where(button, input, select, summary):focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+::selection { background: var(--accent-soft); color: var(--ink); }

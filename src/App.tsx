@@ -1,51 +1,69 @@
-import { useRef, useState } from "react";
-import { ArrowUpRight, Search, Usb, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { ArrowUpRight, Search, X } from "lucide-react";
 import { Sidebar, type NavTab } from "./components/layout/Sidebar";
 import { Dashboard } from "./components/layout/Dashboard";
-import { GalleryView } from "./components/layout/GalleryView";
+import { GalleryView, type VaultView } from "./components/layout/GalleryView";
 import { SettingsView } from "./components/layout/SettingsView";
 import { ToastNotification } from "./components/ui/ToastNotification";
 import { SyncProvider, useSync } from "./context/SyncContext";
 import "./App.css";
 
 function AppContent() {
-  const [tab, setTab] = useState<NavTab>("photos");
+  const [tab, setTab] = useState<NavTab>("vault");
+  const [vaultView, setVaultView] = useState<VaultView>("photos");
   const [search, setSearch] = useState("");
   const searchInput = useRef<HTMLInputElement>(null);
-  const { openDestinationFolder } = useSync();
-  const inLibrary = tab === "photos" || tab === "folders" || tab === "favorites";
+  const { openDestinationFolder, settings } = useSync();
+
+  useEffect(() => {
+    const preference = settings.theme || "system";
+    const windowsTheme = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      document.documentElement.dataset.theme = preference === "system"
+        ? windowsTheme.matches ? "dark" : "light"
+        : preference;
+    };
+    apply();
+    windowsTheme.addEventListener("change", apply);
+    getCurrentWindow().setTheme(preference === "system" ? null : preference).catch(console.error);
+    return () => windowsTheme.removeEventListener("change", apply);
+  }, [settings.theme]);
 
   function navigate(next: NavTab) {
+    if (next === tab) return;
     setTab(next);
     setSearch("");
   }
+
+  const searchLabel = tab === "vault" ? "Search the vault" : "Search phone media";
 
   return (
     <div className="app-shell">
       <Sidebar tab={tab} onNavigate={navigate} />
       <div className="app-main">
         <header className="topbar">
-          {inLibrary ? (
+          {tab !== "settings" ? (
             <label className="library-search">
               <Search size={18} aria-hidden="true" />
               <input ref={searchInput} value={search} onChange={(event) => setSearch(event.target.value)}
-                type="search" placeholder="Search photos, videos, and folders" aria-label="Search library" />
+                type="search" placeholder={searchLabel} aria-label={searchLabel} />
               {search && <button className="icon-button" aria-label="Clear search" onClick={() => {
                 setSearch("");
                 searchInput.current?.focus();
               }}><X size={17} /></button>}
             </label>
           ) : <div />}
-          <div className="topbar-actions">
-            <button className="quiet-button" onClick={openDestinationFolder}><ArrowUpRight size={17} /> <span>Open vault</span></button>
-            {tab !== "backup" && (
-              <button className="primary-button" onClick={() => navigate("backup")}><Usb size={17} /> Backup</button>
-            )}
-          </div>
+          {tab === "vault" && <div className="topbar-actions">
+            <button className="quiet-button" aria-label="Open vault folder" onClick={openDestinationFolder}>
+              <ArrowUpRight size={17} /> <span>Open vault</span>
+            </button>
+          </div>}
         </header>
         <main className="main-scroll" key={tab}>
-          {inLibrary && <GalleryView view={tab} search={search} onBackup={() => navigate("backup")} />}
-          {tab === "backup" && <Dashboard onNavigateToSettings={() => navigate("settings")} onOpenLibrary={() => navigate("photos")} />}
+          {tab === "vault" && <GalleryView key={vaultView} view={vaultView} onViewChange={setVaultView}
+            search={search} onBackup={() => navigate("device")} />}
+          {tab === "device" && <Dashboard search={search} onNavigateToSettings={() => navigate("settings")} />}
           {tab === "settings" && <SettingsView />}
         </main>
       </div>

@@ -1,5 +1,6 @@
 mod backup;
 mod db;
+mod device_library;
 mod preview;
 mod sync_engine;
 mod wpd;
@@ -11,7 +12,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
-use sync_engine::{ScanSummary, SyncProgressEvent};
+use sync_engine::SyncProgressEvent;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -26,6 +27,9 @@ pub struct AppState {
     backup: Mutex<()>,
     device_io: Mutex<()>,
     cancel_backup: AtomicBool,
+    cancel_browse: AtomicBool,
+    inventory: Mutex<device_library::Inventory>,
+    thumbnail_io: Mutex<()>,
     instance: Mutex<Option<std::fs::File>>,
 }
 
@@ -40,10 +44,18 @@ impl AppState {
 }
 
 #[tauri::command]
-async fn get_devices() -> Result<Vec<DeviceInfo>, String> {
-    tauri::async_runtime::spawn_blocking(wpd::get_connected_devices)
-        .await
-        .map_err(|e| e.to_string())?
+async fn get_devices(app: AppHandle) -> Result<Vec<DeviceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let devices = wpd::get_connected_devices()?;
+        app.state::<AppState>()
+            .inventory
+            .lock()
+            .unwrap()
+            .retain_connected(&devices);
+        Ok(devices)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(windows)]
@@ -87,6 +99,7 @@ fn get_app_settings(state: State<'_, AppState>) -> Result<HashMap<String, String
 
     let keys = [
         "destination_folder",
+        "theme",
         "auto_sync_on_connect",
         "auto_sync_interval_mins",
         "min_battery_threshold",
@@ -111,6 +124,9 @@ fn update_app_setting(
     key: String,
     value: String,
 ) -> Result<bool, String> {
+    if key == "theme" && !matches!(value.as_str(), "system" | "light" | "dark") {
+        return Err("Choose System, Light, or Dark.".into());
+    }
     if key == "destination_folder" {
         let path = std::path::Path::new(&value);
         if !path.is_absolute() || path.parent().is_none() {
@@ -130,6 +146,10 @@ fn update_app_setting(
     let conn = lock.as_ref().ok_or("Database not initialized")?;
 
     db::set_setting(conn, &key, &value).map_err(|e| e.to_string())?;
+    if key == "destination_folder" {
+        state.cancel_browse.store(true, Ordering::Relaxed);
+        state.inventory.lock().unwrap().invalidate();
+    }
     Ok(true)
 }
 
@@ -264,6 +284,8 @@ fn unsync_media_item(
     let conn = lock.as_ref().ok_or("Database not initialized")?;
 
     db::unsync_media_by_remote_path(conn, &device_id, &remote_path).map_err(|e| e.to_string())?;
+    state.cancel_browse.store(true, Ordering::Relaxed);
+    state.inventory.lock().unwrap().invalidate();
     Ok(true)
 }
 
@@ -274,14 +296,48 @@ fn clear_sync_history(state: State<'_, AppState>) -> Result<bool, String> {
     let conn = lock.as_ref().ok_or("Database not initialized")?;
 
     db::clear_all_sync_history(conn).map_err(|e| e.to_string())?;
+    state.cancel_browse.store(true, Ordering::Relaxed);
+    state.inventory.lock().unwrap().invalidate();
     Ok(true)
 }
 
 #[tauri::command]
-async fn scan_device_media(app: AppHandle, device_id: String) -> Result<ScanSummary, String> {
-    tauri::async_runtime::spawn_blocking(move || backup::scan(&app, &device_id))
+async fn browse_device_media(
+    app: AppHandle,
+    device_id: String,
+    refresh: bool,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || backup::browse(&app, &device_id, refresh))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn poll_device_media(
+    state: State<'_, AppState>,
+    device_id: String,
+    generation: u64,
+    offset: usize,
+) -> device_library::ScanUpdate {
+    state
+        .inventory
+        .lock()
+        .unwrap()
+        .poll(&device_id, generation, offset)
+}
+
+#[tauri::command]
+async fn load_device_thumbnails(
+    app: AppHandle,
+    device_id: String,
+    generation: u64,
+    paths: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        backup::device_thumbnails(&app, &device_id, generation, &paths)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -316,6 +372,9 @@ pub fn run() {
             backup: Mutex::new(()),
             device_io: Mutex::new(()),
             cancel_backup: AtomicBool::new(false),
+            cancel_browse: AtomicBool::new(false),
+            inventory: Default::default(),
+            thumbnail_io: Mutex::new(()),
             instance: Mutex::new(None),
         })
         .setup(|app| {
@@ -430,7 +489,9 @@ pub fn run() {
             open_vault_media,
             choose_backup_folder,
             toggle_media_favorite,
-            scan_device_media,
+            browse_device_media,
+            poll_device_media,
+            load_device_thumbnails,
             clear_sync_history,
             unsync_media_item,
             start_sync,

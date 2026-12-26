@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from "react";
 import type {
-  DeviceInfo, AppSettings, SyncedMediaItem, ScanSummary,
+  DeviceInfo, AppSettings, SyncedMediaItem,
   SyncProgressEvent, ToastMessage, DiscoveredMediaFile,
 } from "../types";
 import { tauriApi } from "../services/tauriApi";
@@ -11,19 +11,16 @@ interface SyncContextType {
   selectedDevice: DeviceInfo | null;
   setSelectedDevice: (device: DeviceInfo) => void;
   settings: AppSettings;
-  updateSetting: (key: keyof AppSettings, value: string) => Promise<boolean>;
+  updateSetting: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => Promise<boolean>;
   recentMedia: SyncedMediaItem[];
   galleryMedia: SyncedMediaItem[];
   galleryLoading: boolean;
   galleryError: string | null;
-  scanSummary: ScanSummary | null;
-  scanError: string | null;
-  isScanning: boolean;
+  deviceError: string | null;
   isSyncing: boolean;
   syncProgress: SyncProgressEvent | null;
   startSync: (selectedFiles?: DiscoveredMediaFile[]) => Promise<void>;
   refreshDevices: () => Promise<void>;
-  requestScan: () => void;
   refreshGallery: () => Promise<void>;
   toggleFavorite: (mediaId: number) => Promise<void>;
   unsyncMedia: (deviceId: string, remotePath: string, fileName: string) => Promise<void>;
@@ -35,6 +32,7 @@ interface SyncContextType {
 }
 
 const defaultSettings: AppSettings = {
+  theme: "system",
   destination_folder: "",
   auto_sync_on_connect: "false",
   auto_sync_interval_mins: "0",
@@ -57,17 +55,13 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [galleryMedia, setGalleryMedia] = useState<SyncedMediaItem[]>([]);
   const [galleryLoading, setGalleryLoading] = useState(true);
   const [galleryError, setGalleryError] = useState<string | null>(null);
-  const [scan, setScan] = useState<{ deviceId: string; summary: ScanSummary } | null>(null);
-  const [scanError, setScanError] = useState<string | null>(null);
-  const [isScanning, setIsScanning] = useState(false);
-  const [scanRevision, setScanRevision] = useState(0);
-  const [scanDeviceId, setScanDeviceId] = useState<string>();
   const [manualSync, setManualSync] = useState(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgressEvent | null>(null);
   const isSyncing = manualSync || Boolean(syncProgress && !syncProgress.completed);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const activeRequest = useRef(false);
+  const connectedIds = useRef(new Set<string>());
   const lastBackupError = useRef(new Map<string, string>());
 
   const addToast = useCallback(
@@ -86,17 +80,16 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const loadDevices = useCallback(async () => {
     try {
-      setDevices(await tauriApi.getDevices());
+      const connected = await tauriApi.getDevices();
+      const arrived = connected.find((device) => !connectedIds.current.has(device.id));
+      connectedIds.current = new Set(connected.map((device) => device.id));
+      setDevices(connected);
+      if (arrived) void tauriApi.browseDeviceMedia(arrived.id).catch(console.error);
       setDeviceError(null);
     } catch (error) {
       setDeviceError(String(error));
     }
   }, []);
-
-  const refreshDevices = useCallback(async () => {
-    await loadDevices();
-    setScanRevision((revision) => revision + 1);
-  }, [loadDevices]);
 
   const refreshRecentMedia = useCallback(async () => {
     try {
@@ -137,33 +130,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [loadDevices]);
 
-  const requestScan = useCallback(() => {
-    if (deviceId) {
-      setScanDeviceId(deviceId);
-      setScanRevision((revision) => revision + 1);
-    }
-  }, [deviceId]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setScanError(null);
-    setScan(null);
-    if (!deviceId || scanDeviceId !== deviceId) {
-      setIsScanning(false);
-      return;
-    }
-    setIsScanning(true);
-    tauriApi.scanDeviceMedia(deviceId).then((summary) => {
-      if (!cancelled) setScan({ deviceId, summary });
-    }).catch((error) => {
-      if (!cancelled) setScanError(String(error));
-    }).finally(() => {
-      if (!cancelled) setIsScanning(false);
-    });
-    return () => { cancelled = true; };
-  }, [deviceId, scanDeviceId, scanRevision, settings.destination_folder]);
-
-  const updateSetting = async (key: keyof AppSettings, value: string) => {
+  const updateSetting = async <K extends keyof AppSettings,>(key: K, value: AppSettings[K]) => {
     try {
       await tauriApi.updateAppSetting(key, value);
       setSettings((prev) => ({ ...prev, [key]: value }));
@@ -197,9 +164,6 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!progress.completed) return;
       refreshRecentMedia();
       refreshGallery();
-      if (progress.device_id === deviceId && (!progress.error || progress.copied > 0)) {
-        setScanRevision((revision) => revision + 1);
-      }
       if (progress.error) {
         if (lastBackupError.current.get(progress.device_id) !== progress.error || activeRequest.current) {
           addToast("Backup incomplete", progress.error, "error");
@@ -223,7 +187,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       disposed = true;
       unlisten?.();
     };
-  }, [addToast, deviceId, refreshRecentMedia, refreshGallery, settings.sound_alerts_enabled]);
+  }, [addToast, refreshRecentMedia, refreshGallery, settings.sound_alerts_enabled]);
 
   useEffect(() => {
     let disposed = false;
@@ -241,7 +205,6 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const unsyncMedia = async (id: string, remotePath: string, fileName: string) => {
     try {
       await tauriApi.unsyncMediaItem(id, remotePath);
-      setScanRevision((revision) => revision + 1);
       await Promise.all([refreshRecentMedia(), refreshGallery()]);
       addToast("Backup record reset", fileName, "info");
     } catch (error) {
@@ -266,7 +229,6 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       await tauriApi.clearSyncHistory();
       await Promise.all([refreshRecentMedia(), refreshGallery()]);
-      setScanRevision((revision) => revision + 1);
       addToast("Backup history cleared", "Vault files are still available.", "info");
     } catch (error) {
       addToast("Could not clear history", String(error), "error");
@@ -285,9 +247,8 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     <SyncContext.Provider value={{
       devices, selectedDevice, setSelectedDevice: (device) => setSelectedId(device.id),
       settings, updateSetting, recentMedia, galleryMedia, galleryLoading, galleryError,
-      scanSummary: scan?.deviceId === deviceId ? scan?.summary ?? null : null,
-      scanError: deviceError ?? scanError, isScanning, isSyncing, syncProgress, startSync,
-      refreshDevices, requestScan, refreshGallery, toggleFavorite, unsyncMedia, clearHistory,
+      deviceError, isSyncing, syncProgress, startSync,
+      refreshDevices: loadDevices, refreshGallery, toggleFavorite, unsyncMedia, clearHistory,
       openDestinationFolder, toasts, addToast, dismissToast,
     }}>
       {children}

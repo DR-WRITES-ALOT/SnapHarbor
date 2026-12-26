@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
-  DeviceInfo, AppSettings, StorageStats, SyncedMediaItem, ScanSummary, SyncProgressEvent,
+  DeviceInfo, AppSettings, StorageStats, SyncedMediaItem, DeviceScanUpdate, SyncProgressEvent,
 } from "../types";
 
 export const tauriApi = {
@@ -15,7 +15,12 @@ export const tauriApi = {
     invoke<SyncedMediaItem[]>("get_vault_gallery", { deviceId, favoritesOnly }),
   toggleMediaFavorite: (mediaId: number) => invoke<boolean>("toggle_media_favorite", { mediaId }),
   clearSyncHistory: () => invoke<boolean>("clear_sync_history"),
-  scanDeviceMedia: (deviceId: string) => invoke<ScanSummary>("scan_device_media", { deviceId }),
+  browseDeviceMedia: (deviceId: string, refresh = false) =>
+    invoke<boolean>("browse_device_media", { deviceId, refresh }),
+  pollDeviceMedia: (deviceId: string, generation: number, offset: number) =>
+    invoke<DeviceScanUpdate>("poll_device_media", { deviceId, generation, offset }),
+  loadDeviceThumbnails: (deviceId: string, generation: number, paths: string[]) =>
+    invoke<Record<string, string>>("load_device_thumbnails", { deviceId, generation, paths }),
   unsyncMediaItem: (deviceId: string, remotePath: string) =>
     invoke<boolean>("unsync_media_item", { deviceId, remotePath }),
   startSync: (deviceId: string, selectedPaths?: string[]) =>

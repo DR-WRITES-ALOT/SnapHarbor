@@ -1,6 +1,7 @@
-import { Bell, Clock, FolderOpen, HardDrive, LoaderCircle, Power, Usb, Volume2 } from "lucide-react";
+import { Bell, Clock, FolderOpen, HardDrive, LoaderCircle, Monitor, Power, Usb, Volume2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useSync } from "../../context/SyncContext";
+import type { ThemePreference } from "../../types";
 import { tauriApi } from "../../services/tauriApi";
 
 function SettingRow({ title, description, icon, children }: {
@@ -50,6 +51,15 @@ export function SettingsView() {
             {choosing && <LoaderCircle size={16} className="spin" />} Change folder
           </button>
         </div>
+      </section>
+      <section className="panel settings-panel">
+        <h2>Appearance</h2>
+        <SettingRow title="Theme" description="System follows your Windows app color setting." icon={<Monitor size={20} />}>
+          <select aria-label="Theme" value={settings.theme ?? "system"}
+            onChange={(event) => updateSetting("theme", event.target.value as ThemePreference)}>
+            <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
+          </select>
+        </SettingRow>
       </section>
       <section className="panel settings-panel">
         <h2>Automatic backup</h2>

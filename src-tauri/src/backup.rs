@@ -1,13 +1,14 @@
-use crate::db;
 use crate::sync_engine::{
-    destination_path, scan_directory, select_files, DiscoveredMediaFile, ScanSummary, SourceScan,
+    destination_path, scan_directory, select_files, DiscoveredMediaFile, SourceScan,
     SyncProgressEvent, Vault,
 };
 use crate::wpd::{self, DeviceInfo};
 use crate::AppState;
+use crate::{db, device_library};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -68,7 +69,12 @@ impl Source {
         }
     }
 
-    fn scan(&self, vault: &Path) -> Result<SourceScan, String> {
+    fn scan(
+        &self,
+        vault: &Path,
+        observe: &mut impl FnMut(&DiscoveredMediaFile),
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<SourceScan, String> {
         let mut scan = match self {
             Self::Directory(root) => {
                 if vault.starts_with(root.canonicalize().map_err(|error| error.to_string())?) {
@@ -76,10 +82,10 @@ impl Source {
                         "Choose a backup folder on a different drive from the source.".into(),
                     );
                 }
-                scan_directory(root, vault)?
+                scan_directory(root, vault, observe, cancelled)?
             }
             #[cfg(windows)]
-            Self::Portable(source) => source.scan()?,
+            Self::Portable(source) => source.scan(observe, cancelled)?,
         };
         scan.files.sort_by(|a, b| a.source_path.cmp(&b.source_path));
         Ok(scan)
@@ -98,6 +104,86 @@ impl Source {
     }
 }
 
+const MAX_THUMBNAIL_SOURCE: u64 = 16 * 1024 * 1024;
+
+fn thumbnail_jpeg(reader: impl Read) -> Option<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_THUMBNAIL_SOURCE + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_THUMBNAIL_SOURCE {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(16_000);
+    limits.max_image_height = Some(16_000);
+    reader.limits(limits);
+    let thumb = reader.decode().ok()?.thumbnail(300, 300).into_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 78)
+        .encode_image(&thumb)
+        .ok()?;
+    Some(STANDARD.encode(jpeg))
+}
+
+pub fn device_thumbnails(
+    app: &AppHandle,
+    device_id: &str,
+    generation: u64,
+    paths: &[String],
+) -> Result<HashMap<String, String>, String> {
+    let state = app.state::<AppState>();
+    let _guard = state
+        .thumbnail_io
+        .lock()
+        .map_err(|error| error.to_string())?;
+    let files = state
+        .inventory
+        .lock()
+        .unwrap()
+        .thumbnail_files(device_id, generation, paths);
+    if files.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let source = Source::connect(&connected_device(device_id)?)?;
+    let mut result = HashMap::new();
+    for file in files {
+        let small_image = !file.is_video
+            && file
+                .expected_size
+                .is_some_and(|size| size <= MAX_THUMBNAIL_SOURCE);
+        let thumb = match &source {
+            Source::Directory(_) if small_image => {
+                source.reader(&file).ok().and_then(thumbnail_jpeg)
+            }
+            #[cfg(windows)]
+            Source::Portable(phone) => phone.thumbnail_object(&file).and_then(|id| {
+                phone
+                    .thumbnail_reader(&id)
+                    .ok()
+                    .and_then(thumbnail_jpeg)
+                    .or_else(|| {
+                        if small_image {
+                            phone.reader(&id).ok().and_then(thumbnail_jpeg)
+                        } else {
+                            None
+                        }
+                    })
+            }),
+            _ => None,
+        };
+        if let Some(thumb) = thumb {
+            result.insert(file.source_path, thumb);
+        }
+    }
+    Ok(result)
+}
+
 fn connected_device(device_id: &str) -> Result<DeviceInfo, String> {
     wpd::get_connected_devices()?
         .into_iter()
@@ -105,40 +191,86 @@ fn connected_device(device_id: &str) -> Result<DeviceInfo, String> {
         .ok_or_else(|| "The device disconnected. Reconnect it and allow file transfer.".into())
 }
 
-pub fn scan(app: &AppHandle, device_id: &str) -> Result<ScanSummary, String> {
+fn discover(
+    state: &AppState,
+    device_id: &str,
+    source: &Source,
+    root: &Path,
+    receipts: &HashMap<String, db::BackupReceipt>,
+    cancelled: impl Fn() -> bool,
+) -> Result<SourceScan, String> {
+    let generation = state.inventory.lock().unwrap().begin(device_id);
+    let mut inspected = 0;
+    let mut changes = Vec::new();
+    let mut last_update = Instant::now();
+    let scan = source.scan(
+        root,
+        &mut |file| {
+            inspected += 1;
+            if let Some(reason) =
+                device_library::pending_reason(file, receipts.get(&file.source_path))
+            {
+                changes.push((file.clone(), reason));
+            }
+            if inspected == 1
+                || changes.len() >= 64
+                || last_update.elapsed() >= Duration::from_millis(150)
+            {
+                state.inventory.lock().unwrap().record(
+                    device_id,
+                    generation,
+                    inspected,
+                    std::mem::take(&mut changes),
+                );
+                last_update = Instant::now();
+            }
+        },
+        &cancelled,
+    );
+    let mut inventory = state.inventory.lock().unwrap();
+    inventory.record(device_id, generation, inspected, changes);
+    inventory.finish(
+        device_id,
+        generation,
+        scan.as_ref().map(SourceScan::warning).map_err(Clone::clone),
+        cancelled(),
+    );
+    scan
+}
+
+pub fn browse(app: &AppHandle, device_id: &str, refresh: bool) -> Result<bool, String> {
     let state = app.state::<AppState>();
-    let _guard = state.device_io.lock().map_err(|e| e.to_string())?;
+    if !refresh && state.inventory.lock().unwrap().cached(device_id) {
+        return Ok(true);
+    }
+    // A backup may interrupt browsing and use its own enumeration to update the same list.
+    let Ok(backup_gate) = state.backup.try_lock() else {
+        return Ok(false);
+    };
+    let Ok(_source_guard) = state.device_io.try_lock() else {
+        return Ok(false);
+    };
+    state.cancel_browse.store(false, Ordering::Relaxed);
+    drop(backup_gate);
     let options = state.with_db(|conn| Ok(Options::read(conn)))?;
     let vault = options
         .destination
         .canonicalize()
-        .unwrap_or_else(|_| options.destination.clone());
+        .unwrap_or(options.destination);
     let receipts = state.with_db(|conn| db::backup_receipts(conn, device_id, &vault))?;
-    let device = connected_device(device_id)?;
-    let scan = Source::connect(&device)?.scan(&vault)?;
-    let warning = scan.warning();
-    let mut files = scan.files;
-    for file in &mut files {
-        file.is_synced = receipts.get(&file.source_path).is_some_and(|receipt| {
-            file.fingerprint.is_some()
-                && file.fingerprint == receipt.fingerprint
-                && file.expected_size == Some(receipt.bytes)
-                && fs::metadata(&receipt.path)
-                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() == receipt.bytes)
-        });
-    }
-    Ok(ScanSummary {
-        total_discovered: files.len(),
-        total_bytes: files.iter().map(|file| file.file_size_bytes).sum(),
-        unsynced_count: files.iter().filter(|file| !file.is_synced).count(),
-        unsynced_bytes: files
-            .iter()
-            .filter(|file| !file.is_synced)
-            .map(|file| file.file_size_bytes)
-            .sum(),
-        files,
-        warning,
-    })
+    let source = match connected_device(device_id).and_then(|device| Source::connect(&device)) {
+        Ok(source) => source,
+        Err(error) => {
+            let mut inventory = state.inventory.lock().unwrap();
+            let generation = inventory.begin(device_id);
+            inventory.finish(device_id, generation, Err(error), false);
+            return Ok(true);
+        }
+    };
+    discover(&state, device_id, &source, &vault, &receipts, || {
+        state.cancel_browse.load(Ordering::Relaxed)
+    })?;
+    Ok(true)
 }
 
 pub fn run(
@@ -151,6 +283,7 @@ pub fn run(
     let state = app.state::<AppState>();
     let _guard = state.backup.try_lock().map_err(|_| BUSY)?;
     state.cancel_backup.store(false, Ordering::Relaxed);
+    state.cancel_browse.store(true, Ordering::Relaxed);
     let options = state.with_db(|conn| Ok(Options::read(conn)))?;
     let mut progress = SyncProgressEvent {
         device_id: device_id.into(),
@@ -239,7 +372,21 @@ fn transfer(
         .destination
         .canonicalize()
         .map_err(|e| format!("Cannot open the vault: {e}"))?;
-    let scan = source.scan(&root)?;
+    let receipts = state.with_db(|conn| {
+        db::register_or_update_device(
+            conn,
+            &device.id,
+            &device.name,
+            device.manufacturer.as_deref(),
+        )?;
+        db::backup_receipts(conn, &device.id, &root)
+    })?;
+    let scan = discover(state, device_id, &source, &root, &receipts, || {
+        state.cancel_backup.load(Ordering::Relaxed)
+    })?;
+    if state.cancel_backup.load(Ordering::Relaxed) {
+        return Err("Backup stopped by the user.".into());
+    }
     let warning = scan.warning();
     let files = select_files(scan.files, selected)?;
     if files.is_empty() {
@@ -253,15 +400,6 @@ fn transfer(
     }
     progress.total_files = files.len();
     progress.total_bytes = files.iter().map(|file| file.file_size_bytes).sum();
-    let receipts = state.with_db(|conn| {
-        db::register_or_update_device(
-            conn,
-            &device.id,
-            &device.name,
-            device.manufacturer.as_deref(),
-        )?;
-        db::backup_receipts(conn, &device.id, &root)
-    })?;
     let mut vault = Vault::open(root, &state.cancel_backup)?;
     let mut first_error = None;
     let mut consecutive_errors = 0;
@@ -272,6 +410,7 @@ fn transfer(
             break;
         }
         progress.current_file.clone_from(&file.name);
+        progress.source_path = Some(file.source_path.clone());
         progress.status = format!("Checking {} of {}", progress.current_index + 1, files.len());
         if last_update.elapsed() >= Duration::from_millis(150) {
             emit(app, progress);
@@ -313,6 +452,11 @@ fn transfer(
         })();
         match saved {
             Ok(saved) => {
+                state
+                    .inventory
+                    .lock()
+                    .unwrap()
+                    .resolve(device_id, &file.source_path, saved.copied);
                 consecutive_errors = 0;
                 if saved.copied {
                     progress.copied += 1;

@@ -26,22 +26,15 @@ pub struct DiscoveredMediaFile {
     pub fingerprint: Option<String>,
     #[serde(skip)]
     pub object_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScanSummary {
-    pub total_discovered: usize,
-    pub total_bytes: u64,
-    pub unsynced_count: usize,
-    pub unsynced_bytes: u64,
-    pub files: Vec<DiscoveredMediaFile>,
-    pub warning: Option<String>,
+    #[serde(skip)]
+    pub persistent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SyncProgressEvent {
     pub device_id: String,
     pub current_file: String,
+    pub source_path: Option<String>,
     pub current_index: usize,
     pub total_files: usize,
     pub percent: u32,
@@ -129,7 +122,12 @@ impl SourceScan {
     }
 }
 
-pub fn scan_directory(root: &Path, vault: &Path) -> Result<SourceScan, String> {
+pub fn scan_directory(
+    root: &Path,
+    vault: &Path,
+    observe: &mut impl FnMut(&DiscoveredMediaFile),
+    cancelled: &impl Fn() -> bool,
+) -> Result<SourceScan, String> {
     let root = root
         .canonicalize()
         .map_err(|e| format!("{}: {e}", root.display()))?;
@@ -150,6 +148,9 @@ pub fn scan_directory(root: &Path, vault: &Path) -> Result<SourceScan, String> {
                             .eq_ignore_ascii_case(name)
                     }))
     }) {
+        if cancelled() {
+            break;
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -185,7 +186,7 @@ pub fn scan_directory(root: &Path, vault: &Path) -> Result<SourceScan, String> {
             .ok()
             .map(DateTime::<Utc>::from)
             .or(modified);
-        scan.files.push(DiscoveredMediaFile {
+        let file = DiscoveredMediaFile {
             name,
             source_path: source_path.to_owned(),
             source_folder: folder_from_source_path(source_path),
@@ -197,7 +198,10 @@ pub fn scan_directory(root: &Path, vault: &Path) -> Result<SourceScan, String> {
             expected_size: Some(metadata.len()),
             fingerprint: modified.map(|date| date.to_rfc3339()),
             object_id: None,
-        });
+            persistent_id: None,
+        };
+        observe(&file);
+        scan.files.push(file);
     }
     Ok(scan)
 }
@@ -585,7 +589,9 @@ mod tests {
         fs::write(deep.join("same.MOV"), "deep").unwrap();
         fs::write(folder.path().join("same.MOV"), "root").unwrap();
         fs::write(folder.path().join("notes.txt"), "ignored").unwrap();
-        let files = scan_directory(folder.path(), vault.path()).unwrap().files;
+        let files = scan_directory(folder.path(), vault.path(), &mut |_| {}, &|| false)
+            .unwrap()
+            .files;
         assert_eq!(files.len(), 2);
         let nested = files
             .iter()
