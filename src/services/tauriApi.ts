@@ -21,6 +21,8 @@ export const tauriApi = {
   startSync: (deviceId: string, selectedPaths?: string[]) =>
     invoke<SyncProgressEvent>("start_sync", { deviceId, selectedPaths }),
   cancelSync: () => invoke<void>("cancel_sync"),
+  chooseBackupFolder: () => invoke<string | null>("choose_backup_folder"),
+  openVaultMedia: (id: number, reveal = false) => invoke<void>("open_vault_media", { id, reveal }),
   openPath: (path: string) => invoke<void>("open_backup_path", { path }),
   listenTraySyncTrigger: (callback: () => void) => listen("tray://trigger-sync", callback),
   listenSyncProgress: (callback: (event: SyncProgressEvent) => void) =>

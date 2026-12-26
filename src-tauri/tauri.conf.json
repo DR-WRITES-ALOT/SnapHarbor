@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SnapHarbor",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "identifier": "com.snapharbor.photos",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "SnapHarbor - Fast USB & SD Media Vault",
+        "title": "SnapHarbor",
         "width": 1200,
         "height": 800,
         "minWidth": 900,
@@ -20,8 +20,7 @@
       }
     ],
     "security": {
-      "csp": null,
-      "assetProtocol": { "enable": true, "scope": [] }
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' data: harbor-media: http://harbor-media.localhost; media-src 'self' harbor-media: http://harbor-media.localhost; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {

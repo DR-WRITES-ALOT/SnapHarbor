@@ -1,8 +1,10 @@
+use crate::sync_engine::{file_kind, folder_from_source_path};
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SyncedMediaItem {
     pub id: i64,
     pub device_id: String,
@@ -14,6 +16,15 @@ pub struct SyncedMediaItem {
     pub synced_at: String,
     pub deleted_from_phone: bool,
     pub is_favorite: bool,
+    pub is_video: bool,
+    pub folders: Vec<SourceFolder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceFolder {
+    pub device_id: String,
+    pub device_name: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,11 +111,25 @@ pub fn init_db(db_path: PathBuf) -> Result<Connection> {
             source_path TEXT NOT NULL,
             vault_root TEXT NOT NULL,
             fingerprint TEXT,
+            source_folder TEXT,
             media_id INTEGER NOT NULL REFERENCES synced_media(id) ON DELETE CASCADE,
             PRIMARY KEY (device_id, source_path, vault_root)
         );
+        CREATE INDEX IF NOT EXISTS idx_backup_media ON backup_sources(media_id);
         DELETE FROM synced_media WHERE file_hash_sha256 GLOB 'sim_hash_*';",
     )?;
+
+    let has_folder: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('backup_sources') WHERE name = 'source_folder')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_folder {
+        conn.execute(
+            "ALTER TABLE backup_sources ADD COLUMN source_folder TEXT",
+            [],
+        )?;
+    }
 
     // Seed default settings if not existing
     seed_default_settings(&conn)?;
@@ -117,14 +142,10 @@ fn seed_default_settings(conn: &Connection) -> Result<()> {
 
     let defaults = [
         ("destination_folder", default_destination.as_str()),
-        ("organize_by_date", "true"),
-        ("date_format", "YYYY/MM"),
         ("auto_sync_on_connect", "false"),
         ("auto_sync_interval_mins", "0"),
         ("min_battery_threshold", "20"),
         ("sound_alerts_enabled", "true"),
-        ("backup_all_files", "true"),
-        ("include_videos", "true"),
         ("enable_notifications", "true"),
         ("minimize_to_tray", "true"),
     ];
@@ -191,6 +212,7 @@ pub struct BackupReceipt {
     pub hash: String,
     pub bytes: u64,
     pub fingerprint: Option<String>,
+    pub source_folder: Option<String>,
 }
 
 pub fn backup_receipts(
@@ -199,7 +221,7 @@ pub fn backup_receipts(
     vault: &Path,
 ) -> Result<std::collections::HashMap<String, BackupReceipt>> {
     let mut stmt = conn.prepare(
-        "SELECT source_path, local_path, file_hash_sha256, file_size_bytes, fingerprint
+        "SELECT source_path, local_path, file_hash_sha256, file_size_bytes, fingerprint, source_folder
          FROM backup_sources JOIN synced_media ON media_id = id
          WHERE backup_sources.device_id = ?1 AND vault_root = ?2",
     )?;
@@ -211,6 +233,7 @@ pub fn backup_receipts(
                 hash: row.get(2)?,
                 bytes: row.get(3)?,
                 fingerprint: row.get(4)?,
+                source_folder: row.get(5)?,
             },
         ))
     })?;
@@ -306,16 +329,17 @@ pub fn record_verified_file(
         transaction.last_insert_rowid()
     };
     transaction.execute(
-        "INSERT INTO backup_sources (device_id, source_path, vault_root, fingerprint, media_id)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO backup_sources (device_id, source_path, vault_root, fingerprint, media_id, source_folder)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(device_id, source_path, vault_root) DO UPDATE SET
-            fingerprint = excluded.fingerprint, media_id = excluded.media_id",
+            fingerprint = excluded.fingerprint, media_id = excluded.media_id, source_folder = excluded.source_folder",
         params![
             device,
             source.source_path,
             vault.to_string_lossy(),
             source.fingerprint,
-            media_id
+            media_id,
+            source.source_folder
         ],
     )?;
     transaction.commit()
@@ -356,30 +380,86 @@ pub fn get_synced_media(
 
     query.push_str(" ORDER BY id DESC ");
 
-    if let Some(l) = limit {
-        query.push_str(&format!(" LIMIT {} ", l));
-    }
-
     let mut stmt = conn.prepare(&query)?;
 
     let rows = stmt.query_map([device_id.filter(|value| !value.is_empty())], |row| {
         let deleted_int: i32 = row.get(8)?;
         let fav_int: i32 = row.get(9)?;
-        Ok(SyncedMediaItem {
+        let local_path: String = row.get(3)?;
+        let (is_media, is_video) = file_kind(&local_path);
+        let item = SyncedMediaItem {
             id: row.get(0)?,
             device_id: row.get(1)?,
             remote_path: row.get(2)?,
-            local_path: row.get(3)?,
+            local_path,
             file_size_bytes: row.get(4)?,
             file_hash_sha256: row.get(5)?,
             media_created_at: row.get(6)?,
             synced_at: row.get(7)?,
             deleted_from_phone: deleted_int == 1,
             is_favorite: fav_int == 1,
-        })
+            is_video,
+            folders: Vec::new(),
+        };
+        Ok(is_media.then_some(item))
     })?;
 
-    rows.collect()
+    rows.filter_map(Result::transpose)
+        .take(limit.unwrap_or(usize::MAX))
+        .collect()
+}
+
+pub fn get_gallery(
+    conn: &Connection,
+    device_id: Option<&str>,
+    favorites_only: bool,
+) -> Result<Vec<SyncedMediaItem>> {
+    let mut records = get_synced_media(conn, None, None, favorites_only)?;
+    let mut stmt = conn.prepare(
+        "SELECT sources.media_id, sources.device_id, devices.friendly_name, sources.source_path, sources.source_folder
+         FROM backup_sources sources JOIN devices ON devices.device_id = sources.device_id
+         UNION ALL
+         SELECT media.id, media.device_id, devices.friendly_name, media.remote_path, NULL
+         FROM synced_media media JOIN devices ON devices.device_id = media.device_id
+         WHERE NOT EXISTS (SELECT 1 FROM backup_sources WHERE media_id = media.id)",
+    )?;
+    let folders = stmt.query_map([], |row| {
+        let stored: Option<String> = row.get(4)?;
+        let raw: Option<String> = row.get(3)?;
+        let path = stored.unwrap_or_else(|| folder_from_source_path(raw.as_deref().unwrap_or("")));
+        Ok((
+            row.get::<_, i64>(0)?,
+            SourceFolder {
+                device_id: row.get(1)?,
+                device_name: row.get(2)?,
+                path,
+            },
+        ))
+    })?;
+    let mut by_media = HashMap::<i64, Vec<SourceFolder>>::new();
+    for row in folders {
+        let (media_id, folder) = row?;
+        let list = by_media.entry(media_id).or_default();
+        if !list.contains(&folder) {
+            list.push(folder);
+        }
+    }
+    for item in &mut records {
+        item.folders = by_media.remove(&item.id).unwrap_or_default();
+    }
+    if let Some(device) = device_id {
+        records.retain(|item| item.folders.iter().any(|folder| folder.device_id == device));
+    }
+    Ok(records)
+}
+
+pub fn media_path(conn: &Connection, id: i64) -> Result<Option<PathBuf>> {
+    conn.query_row(
+        "SELECT local_path FROM synced_media WHERE id = ?1",
+        [id],
+        |row| Ok(PathBuf::from(row.get::<_, String>(0)?)),
+    )
+    .optional()
 }
 
 pub fn clear_all_sync_history(conn: &Connection) -> Result<()> {
@@ -439,6 +519,7 @@ mod tests {
         let mut source = DiscoveredMediaFile {
             name: "first.jpg".into(),
             source_path: "DCIM/first.jpg".into(),
+            source_folder: "DCIM".into(),
             file_size_bytes: 4,
             created_at: None,
             is_video: false,
@@ -450,9 +531,17 @@ mod tests {
         };
         record_verified_file(&mut conn, "phone", root, &source, &saved).unwrap();
         source.source_path = "Download/second.jpg".into();
+        source.source_folder = "Download".into();
         record_verified_file(&mut conn, "phone", root, &source, &saved).unwrap();
         assert_eq!(get_storage_stats(&conn).unwrap().total_files_synced, 1);
         assert_eq!(backup_receipts(&conn, "phone", root).unwrap().len(), 2);
+        let gallery = get_gallery(&conn, None, false).unwrap();
+        assert_eq!(gallery.len(), 1);
+        assert_eq!(gallery[0].folders.len(), 2);
+        assert!(gallery[0]
+            .folders
+            .iter()
+            .any(|folder| folder.path == "Download"));
         unsync_media_by_remote_path(&conn, "phone", "DCIM/first.jpg").unwrap();
         assert_eq!(get_storage_stats(&conn).unwrap().total_files_synced, 1);
         assert_eq!(backup_receipts(&conn, "phone", root).unwrap().len(), 1);

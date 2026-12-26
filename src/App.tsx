@@ -1,105 +1,59 @@
-import { useState } from "react";
-import { motion, AnimatePresence } from "framer-motion";
-import { Sidebar, NavTab } from "./components/layout/Sidebar";
+import { useRef, useState } from "react";
+import { ArrowUpRight, Search, Usb, X } from "lucide-react";
+import { Sidebar, type NavTab } from "./components/layout/Sidebar";
 import { Dashboard } from "./components/layout/Dashboard";
 import { GalleryView } from "./components/layout/GalleryView";
-import { StorageView } from "./components/layout/StorageView";
 import { SettingsView } from "./components/layout/SettingsView";
 import { ToastNotification } from "./components/ui/ToastNotification";
-import { SyncProvider } from "./context/SyncContext";
+import { SyncProvider, useSync } from "./context/SyncContext";
 import "./App.css";
 
 function AppContent() {
-  const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [tab, setTab] = useState<NavTab>("photos");
+  const [search, setSearch] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
+  const { openDestinationFolder } = useSync();
+  const inLibrary = tab === "photos" || tab === "folders" || tab === "favorites";
+
+  function navigate(next: NavTab) {
+    setTab(next);
+    setSearch("");
+  }
 
   return (
-    <main className="w-screen h-screen overflow-hidden relative flex bg-base text-content-primary font-sans selection:bg-content-accent/30">
-      {/* Background Ambient Gradient Layer */}
-      <div className="absolute inset-0 z-[-2] bg-gradient-to-br from-[#0a0a14] via-[#120f26] to-[#0a0a14]">
-        <div
-          className="absolute inset-0 opacity-40 mix-blend-screen pointer-events-none"
-          style={{
-            backgroundImage:
-              "radial-gradient(circle at 20% 30%, rgba(99, 102, 241, 0.15) 0%, transparent 50%), radial-gradient(circle at 80% 70%, rgba(168, 85, 247, 0.1) 0%, transparent 50%)",
-          }}
-        />
+    <div className="app-shell">
+      <Sidebar tab={tab} onNavigate={navigate} />
+      <div className="app-main">
+        <header className="topbar">
+          {inLibrary ? (
+            <label className="library-search">
+              <Search size={18} aria-hidden="true" />
+              <input ref={searchInput} value={search} onChange={(event) => setSearch(event.target.value)}
+                type="search" placeholder="Search photos, videos, and folders" aria-label="Search library" />
+              {search && <button className="icon-button" aria-label="Clear search" onClick={() => {
+                setSearch("");
+                searchInput.current?.focus();
+              }}><X size={17} /></button>}
+            </label>
+          ) : <div />}
+          <div className="topbar-actions">
+            <button className="quiet-button" onClick={openDestinationFolder}><ArrowUpRight size={17} /> <span>Open vault</span></button>
+            {tab !== "backup" && (
+              <button className="primary-button" onClick={() => navigate("backup")}><Usb size={17} /> Backup</button>
+            )}
+          </div>
+        </header>
+        <main className="main-scroll" key={tab}>
+          {inLibrary && <GalleryView view={tab} search={search} onBackup={() => navigate("backup")} />}
+          {tab === "backup" && <Dashboard onNavigateToSettings={() => navigate("settings")} onOpenLibrary={() => navigate("photos")} />}
+          {tab === "settings" && <SettingsView />}
+        </main>
       </div>
-
-      {/* Dark Tint Overlay */}
-      <div className="absolute inset-0 z-[-1] bg-black/40 backdrop-blur-[2px] pointer-events-none" />
-
-      {/* Main Navigation Sidebar */}
-      <Sidebar activeTab={activeTab} onSelectTab={setActiveTab} />
-
-      {/* Dynamic View Tab Rendering with smooth fade animation */}
-      <div className="flex-1 h-full min-h-0 min-w-0 overflow-hidden relative flex flex-col">
-        <AnimatePresence mode="wait">
-          {activeTab === "home" && (
-            <motion.div
-              key="home"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
-              transition={{ duration: 0.2 }}
-              className="w-full h-full min-h-0 flex-1 flex flex-col overflow-hidden"
-            >
-              <Dashboard onNavigateToSettings={() => setActiveTab("settings")} />
-            </motion.div>
-          )}
-
-          {activeTab === "gallery" && (
-            <motion.div
-              key="gallery"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
-              transition={{ duration: 0.2 }}
-              className="w-full h-full min-h-0 flex-1 flex flex-col overflow-hidden"
-            >
-              <GalleryView />
-            </motion.div>
-          )}
-
-          {activeTab === "storage" && (
-            <motion.div
-              key="storage"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
-              transition={{ duration: 0.2 }}
-              className="w-full h-full min-h-0 flex-1 flex flex-col overflow-hidden"
-            >
-              <StorageView />
-            </motion.div>
-          )}
-
-          {activeTab === "settings" && (
-            <motion.div
-              key="settings"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
-              transition={{ duration: 0.2 }}
-              className="w-full h-full min-h-0 flex-1 flex flex-col overflow-hidden"
-            >
-              <SettingsView />
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </div>
-
-      {/* Global Glassmorphic Toast Alerts */}
       <ToastNotification />
-    </main>
+    </div>
   );
 }
 
-function App() {
-  return (
-    <SyncProvider>
-      <AppContent />
-    </SyncProvider>
-  );
+export default function App() {
+  return <SyncProvider><AppContent /></SyncProvider>;
 }
-
-export default App;

@@ -14,6 +14,7 @@ const PART_PREFIX: &str = ".snapharbor-part-";
 pub struct DiscoveredMediaFile {
     pub name: String,
     pub source_path: String,
+    pub source_folder: String,
     pub file_size_bytes: u64,
     pub created_at: Option<String>,
     pub is_video: bool,
@@ -168,6 +169,9 @@ pub fn scan_directory(root: &Path, vault: &Path) -> Result<SourceScan, String> {
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         let (is_media, is_video) = file_kind(&name);
+        if !is_media {
+            continue;
+        }
         let relative = entry
             .path()
             .strip_prefix(&root)
@@ -184,6 +188,7 @@ pub fn scan_directory(root: &Path, vault: &Path) -> Result<SourceScan, String> {
         scan.files.push(DiscoveredMediaFile {
             name,
             source_path: source_path.to_owned(),
+            source_folder: folder_from_source_path(source_path),
             file_size_bytes: metadata.len(),
             created_at: created.map(|date| date.to_rfc3339()),
             is_video,
@@ -269,30 +274,25 @@ pub fn safe_component(name: &str) -> String {
     }
 }
 
-pub fn destination_path(
-    root: &Path,
-    device: &str,
-    item: &DiscoveredMediaFile,
-    format: &str,
-) -> PathBuf {
-    let date = item
-        .created_at
-        .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
-    let date = date.map(|date| date.with_timezone(&Utc));
-    let directory = match (format, date) {
-        ("", _) => root.to_owned(),
-        ("Device/YYYY-MM", Some(date)) => root
-            .join(safe_component(device))
-            .join(date.format("%Y-%m").to_string()),
-        ("Device/YYYY-MM", None) => root.join(safe_component(device)).join("Undated"),
-        ("YYYY-MM-DD", Some(date)) => root.join(date.format("%Y-%m-%d").to_string()),
-        (_, Some(date)) => root
-            .join(date.format("%Y").to_string())
-            .join(date.format("%m").to_string()),
-        (_, None) => root.join("Undated"),
-    };
-    directory.join(safe_component(&item.name))
+pub fn folder_from_source_path(path: &str) -> String {
+    path.rsplit_once(['/', '\\'])
+        .map_or("", |(folder, _)| folder)
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && !part.ends_with(':'))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn destination_path(root: &Path, device: &str, item: &DiscoveredMediaFile) -> PathBuf {
+    let mut destination = root.join(safe_component(device));
+    for folder in item
+        .source_folder
+        .split('/')
+        .filter(|folder| !folder.is_empty())
+    {
+        destination.push(safe_component(folder));
+    }
+    destination.join(safe_component(&item.name))
 }
 
 pub struct Vault<'a> {
@@ -577,20 +577,31 @@ mod tests {
     }
 
     #[test]
-    fn selects_by_full_path_and_discovers_deep_non_media_files() {
+    fn only_discovers_media_and_preserves_deep_phone_folders() {
         let folder = tempfile::tempdir().unwrap();
         let vault = tempfile::tempdir().unwrap();
         let deep = folder.path().join("a/b/c/d/e/f/g/h/i/j");
         fs::create_dir_all(&deep).unwrap();
-        fs::write(deep.join("notes.txt"), "deep").unwrap();
-        fs::write(folder.path().join("notes.txt"), "root").unwrap();
+        fs::write(deep.join("same.MOV"), "deep").unwrap();
+        fs::write(folder.path().join("same.MOV"), "root").unwrap();
+        fs::write(folder.path().join("notes.txt"), "ignored").unwrap();
         let files = scan_directory(folder.path(), vault.path()).unwrap().files;
         assert_eq!(files.len(), 2);
-        let selection = vec!["notes.txt".to_string()];
+        let nested = files
+            .iter()
+            .find(|file| !file.source_folder.is_empty())
+            .unwrap();
+        assert!(nested.is_video);
+        assert_eq!(nested.source_folder, "a/b/c/d/e/f/g/h/i/j");
+        assert_eq!(
+            destination_path(vault.path(), "My phone", nested),
+            vault.path().join("My phone/a/b/c/d/e/f/g/h/i/j/same.MOV")
+        );
+        let selection = vec!["same.MOV".to_string()];
         let chosen = select_files(files.clone(), Some(&selection)).unwrap();
         assert_eq!(chosen.len(), 1);
         assert_eq!(chosen[0].source_path, selection[0]);
-        assert!(!chosen[0].is_media);
+        assert!(chosen[0].is_media);
         assert!(select_files(files, Some(&["missing".into()])).is_err());
     }
 

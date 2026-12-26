@@ -13,6 +13,7 @@ export interface DeviceInfo {
 export interface DiscoveredMediaFile {
   name: string;
   source_path: string;
+  source_folder: string;
   file_size_bytes: number;
   created_at?: string;
   is_video: boolean;
@@ -46,6 +47,12 @@ export interface SyncProgressEvent {
   failed: number;
 }
 
+export interface SourceFolder {
+  device_id: string;
+  device_name: string;
+  path: string;
+}
+
 export interface SyncedMediaItem {
   id: number;
   device_id: string;
@@ -56,7 +63,9 @@ export interface SyncedMediaItem {
   media_created_at?: string;
   synced_at: string;
   deleted_from_phone: boolean;
-  is_favorite?: boolean;
+  is_favorite: boolean;
+  is_video: boolean;
+  folders: SourceFolder[];
 }
 
 export interface StorageStats {
@@ -68,15 +77,11 @@ export interface StorageStats {
 
 export interface AppSettings {
   destination_folder: string;
-  organize_by_date: string;
-  date_format: string;
   auto_sync_on_connect: string;
   auto_sync_interval_mins: string;
   min_battery_threshold: string;
   sound_alerts_enabled: string;
-  backup_all_files: string;
   start_at_login: string;
-  include_videos: string;
   enable_notifications: string;
   minimize_to_tray: string;
 }

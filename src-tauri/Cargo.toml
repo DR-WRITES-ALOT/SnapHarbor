@@ -1,6 +1,6 @@
 [package]
 name = "snapharbor"
-version = "1.1.0"
+version = "1.2.0"
 description = "SnapHarbor - Fast USB & SD Media Vault for Windows"
 authors = ["SnapHarbor"]
 edition = "2021"
@@ -18,8 +18,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
+http-range = "0.1"
+dunce = "1"
 tauri-plugin-notification = "2.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,6 +33,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+rfd = { version = "0.16", default-features = false }
 windows = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_Devices_PortableDevices",
@@ -40,4 +43,3 @@ windows = { version = "0.61", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_Storage_FileSystem",
 ] }
-

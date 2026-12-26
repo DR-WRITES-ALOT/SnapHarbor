@@ -1,5 +1,6 @@
 mod backup;
 mod db;
+mod preview;
 mod sync_engine;
 mod wpd;
 
@@ -86,14 +87,10 @@ fn get_app_settings(state: State<'_, AppState>) -> Result<HashMap<String, String
 
     let keys = [
         "destination_folder",
-        "organize_by_date",
-        "date_format",
         "auto_sync_on_connect",
         "auto_sync_interval_mins",
         "min_battery_threshold",
         "sound_alerts_enabled",
-        "backup_all_files",
-        "include_videos",
         "enable_notifications",
         "minimize_to_tray",
     ];
@@ -163,30 +160,32 @@ async fn get_vault_gallery(
 ) -> Result<Vec<SyncedMediaItem>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut records = state.with_db(|conn| {
-            db::get_synced_media(
-                conn,
-                None,
-                device_id.as_deref(),
-                favorites_only.unwrap_or(false),
-            )
+        let records = state.with_db(|conn| {
+            db::get_gallery(conn, device_id.as_deref(), favorites_only.unwrap_or(false))
         })?;
-        let scope = app.asset_protocol_scope();
-        let mut seen = std::collections::HashSet::new();
-        records.retain_mut(|item| {
-            if !sync_engine::file_kind(&item.local_path).0 {
-                return false;
-            }
+        let mut by_path = HashMap::<PathBuf, usize>::new();
+        let mut gallery: Vec<SyncedMediaItem> = Vec::new();
+        for mut item in records {
             let Ok(path) = Path::new(&item.local_path).canonicalize() else {
-                return false;
+                continue;
             };
-            if !path.is_file() || !seen.insert(path.clone()) || scope.allow_file(&path).is_err() {
-                return false;
+            if !path.is_file() {
+                continue;
             }
-            item.local_path = path.to_string_lossy().into_owned();
-            true
-        });
-        Ok(records)
+            if let Some(index) = by_path.get(&path) {
+                let entry = &mut gallery[*index];
+                for folder in item.folders {
+                    if !entry.folders.contains(&folder) {
+                        entry.folders.push(folder);
+                    }
+                }
+                continue;
+            }
+            item.local_path = dunce::simplified(&path).to_string_lossy().into_owned();
+            by_path.insert(path, gallery.len());
+            gallery.push(item);
+        }
+        Ok(gallery)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -210,13 +209,40 @@ fn open_backup_path(
             .open_path(path.to_string_lossy().into_owned(), None::<String>)
             .map_err(|e| e.to_string());
     }
-    let canonical = Path::new(&path).canonicalize().map_err(|e| e.to_string())?;
-    if !app.asset_protocol_scope().is_allowed(&canonical) {
-        return Err("This file is outside the indexed vault gallery.".into());
+    Err("Choose a backup folder before opening it.".into())
+}
+
+#[tauri::command]
+fn open_vault_media(app: AppHandle, id: i64, reveal: bool) -> Result<(), String> {
+    let canonical = preview::indexed_path(&app, id)?;
+    let path = dunce::simplified(&canonical);
+    if reveal {
+        app.opener()
+            .reveal_item_in_dir(path)
+            .map_err(|error| error.to_string())
+    } else {
+        app.opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<String>)
+            .map_err(|error| error.to_string())
     }
-    app.opener()
-        .reveal_item_in_dir(canonical)
-        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn choose_backup_folder(window: tauri::WebviewWindow) -> Option<String> {
+    #[cfg(windows)]
+    {
+        rfd::AsyncFileDialog::new()
+            .set_parent(&window)
+            .set_title("Choose the SnapHarbor backup folder")
+            .pick_folder()
+            .await
+            .map(|folder| folder.path().to_string_lossy().into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
 }
 
 #[tauri::command]
@@ -279,6 +305,12 @@ async fn start_sync(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("harbor-media", |context, request, responder| {
+            let app = context.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(preview::respond(&app, request))
+            });
+        })
         .manage(AppState {
             db_conn: Mutex::new(None),
             backup: Mutex::new(()),
@@ -395,6 +427,8 @@ pub fn run() {
             get_recent_media,
             get_vault_gallery,
             open_backup_path,
+            open_vault_media,
+            choose_backup_folder,
             toggle_media_favorite,
             scan_device_media,
             clear_sync_history,

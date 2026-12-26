@@ -296,6 +296,9 @@ mod platform {
                             continue;
                         };
                         let (is_media, is_video) = file_kind(&name);
+                        if !is_media {
+                            continue;
+                        }
                         let size =
                             unsafe { values.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE) }.ok();
                         let modified = date_value(&values, &WPD_OBJECT_DATE_MODIFIED);
@@ -310,6 +313,7 @@ mod platform {
                         scan.files.push(DiscoveredMediaFile {
                             name,
                             source_path,
+                            source_folder: path.trim_start_matches('/').to_owned(),
                             file_size_bytes: size.unwrap_or(0),
                             created_at,
                             is_video,

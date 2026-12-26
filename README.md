@@ -1,26 +1,25 @@
 # SnapHarbor
 
-Local USB backup for Windows. SnapHarbor stores one verified copy of each unique file in a vault folder on your PC or another drive.
+A local photo and video backup for Windows with a date-based gallery and albums that mirror your phone folders.
 
-## Set up automatic backup
+## Set up a backup
 
-1. Install SnapHarbor and choose a dedicated vault folder in **Settings**. Use a drive with enough room for the phone's files.
-2. In **Settings**, enable **Auto-Sync on Device Plug-In** and **Start at Windows Sign-In**. Set **Periodic Sync Interval** to 15 minutes if the device stays connected and you want it checked for new files. Closing the window sends SnapHarbor to the tray by default.
-3. Connect the unlocked phone with a USB data cable. On Android, choose **File transfer**. If an iPhone prompts you to trust the PC, accept and keep the phone unlocked as needed.
-4. Check the dashboard for the number of files saved or already in the vault. If Windows cannot access the phone, SnapHarbor reports the error and retries while the connected device is available. You can also select individual files or run **Back Up Device** to verify them manually.
-5. To reclaim space, open your saved files in the vault before removing originals on the phone. SnapHarbor reads the phone over USB and leaves deletion to you.
+1. Open **Settings** and use **Change folder** to choose a dedicated vault on a drive with room for your photos and videos.
+2. Connect and unlock the phone. On Android, select **File transfer**. On iPhone, accept **Trust This Computer** if prompted.
+3. Open **Device backup** and select **Back up device** or **Choose files**. To automate future backups, enable **Back up when plugged in** and **Start at Windows sign-in** in Settings. You can also set a periodic check while the device stays connected.
+4. Review the backup result and open copies in **Photos** before deleting originals from the phone.
 
-## Backup coverage
+## Browse your library
 
-- The default settings include photos, videos, and other files Windows can access over USB. The **Files to Back Up** settings can restrict this to media or exclude videos. Android MTP can expose shared internal storage and an SD card. iPhones commonly expose camera photos and videos over USB. App-private data, messages, system data, and cloud-only items require the phone platform's own backup or export.
-- SnapHarbor checks file contents to identify exact duplicates, including files already in the selected vault. Files with the same name and different contents get separate names. It adopts matching existing files and leaves existing vault files in place.
-- New files are staged on the destination drive, checked for length when the device reports it, and verified against the bytes read from the source before they are published to the vault. A stopped or interrupted run preserves completed files, and the next run can pick them up from disk.
-- Automatic runs reuse source records when a device provides stable file identity and modification metadata, and verify the matching copy in the vault. A manual **Back Up Device** run checks the source bytes again.
-- A removable drive can be backed up to a different drive. The vault gallery shows photos and videos. Other backed-up files are available in the vault folder and appear in recent backup history.
+- **Photos** groups the backed-up images and videos by their date on the device. Items missing a source date appear under **Unknown date**.
+- **Phone folders** groups files by their original folder and device. New copies are placed in `vault / device / original folder / file`. Existing copies keep their current disk location and appear in albums using the source folders recorded at backup time.
+- Identical files share one disk copy. A photo from multiple phone folders can appear in each folder album and once on the main timeline.
+- Open a photo or video for a preview, then use the star to add it to **Favorites**. The viewer can open the original in Windows for formats that need a different codec or app.
+- New backups include only USB-visible images and videos. A run with inaccessible folders or unverified transfers reports **Backup incomplete** and can reuse completed copies on retry.
 
 ## Build on Windows
 
-Install Node.js, Rust stable, and the Visual Studio C++ Build Tools with a Windows SDK, then run:
+Install Node.js, Rust stable, and the Visual Studio C++ Build Tools with a Windows SDK.
 
 ```powershell
 npm ci
@@ -28,7 +27,7 @@ npm run tauri dev
 npm run tauri build
 ```
 
-Run the backend tests from a Visual Studio Developer PowerShell after building the frontend:
+Run the tests from a Visual Studio Developer PowerShell after building the frontend.
 
 ```powershell
 npm run build

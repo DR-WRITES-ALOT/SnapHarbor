@@ -9,31 +9,31 @@ export const ToastNotification: React.FC = () => {
   const getIcon = (type: string) => {
     switch (type) {
       case "success":
-        return <CheckCircle2 size={18} className="text-emerald-400 shrink-0" />;
+        return <CheckCircle2 size={18} className="text-emerald-700 shrink-0" />;
       case "warning":
-        return <AlertTriangle size={18} className="text-amber-400 shrink-0" />;
+        return <AlertTriangle size={18} className="text-amber-700 shrink-0" />;
       case "error":
-        return <XCircle size={18} className="text-rose-400 shrink-0" />;
+        return <XCircle size={18} className="text-rose-700 shrink-0" />;
       default:
-        return <Info size={18} className="text-blue-400 shrink-0" />;
+        return <Info size={18} className="text-blue-700 shrink-0" />;
     }
   };
 
   const getBorder = (type: string) => {
     switch (type) {
       case "success":
-        return "border-emerald-500/30 bg-emerald-950/40";
+        return "border-emerald-500/30 bg-emerald-50";
       case "warning":
-        return "border-amber-500/30 bg-amber-950/40";
+        return "border-amber-500/30 bg-amber-50";
       case "error":
-        return "border-rose-500/30 bg-rose-950/40";
+        return "border-rose-500/30 bg-rose-50";
       default:
-        return "border-blue-500/30 bg-blue-950/40";
+        return "border-blue-500/30 bg-blue-50";
     }
   };
 
   return (
-    <div className="fixed bottom-6 right-6 z-50 flex flex-col gap-3 max-w-sm w-full pointer-events-none">
+    <div aria-live="polite" className="fixed bottom-6 right-6 z-50 flex flex-col gap-3 max-w-sm w-full pointer-events-none">
       <AnimatePresence>
         {toasts.map((toast) => (
           <motion.div

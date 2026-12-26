@@ -18,9 +18,6 @@ pub const BUSY: &str = "Another backup is already running.";
 
 struct Options {
     destination: PathBuf,
-    date_format: String,
-    all_files: bool,
-    include_videos: bool,
     min_battery: u32,
     notify: bool,
 }
@@ -29,13 +26,6 @@ impl Options {
     fn read(conn: &rusqlite::Connection) -> Self {
         Self {
             destination: db::get_setting(conn, "destination_folder", "").into(),
-            date_format: if db::get_setting(conn, "organize_by_date", "true") == "true" {
-                db::get_setting(conn, "date_format", "YYYY/MM")
-            } else {
-                String::new()
-            },
-            all_files: db::get_setting(conn, "backup_all_files", "true") == "true",
-            include_videos: db::get_setting(conn, "include_videos", "true") == "true",
             min_battery: db::get_setting(conn, "min_battery_threshold", "20")
                 .parse()
                 .unwrap_or(20),
@@ -78,7 +68,7 @@ impl Source {
         }
     }
 
-    fn scan(&self, options: &Options, vault: &Path) -> Result<SourceScan, String> {
+    fn scan(&self, vault: &Path) -> Result<SourceScan, String> {
         let mut scan = match self {
             Self::Directory(root) => {
                 if vault.starts_with(root.canonicalize().map_err(|error| error.to_string())?) {
@@ -91,9 +81,6 @@ impl Source {
             #[cfg(windows)]
             Self::Portable(source) => source.scan()?,
         };
-        scan.files.retain(|file| {
-            (options.all_files || file.is_media) && (options.include_videos || !file.is_video)
-        });
         scan.files.sort_by(|a, b| a.source_path.cmp(&b.source_path));
         Ok(scan)
     }
@@ -128,7 +115,7 @@ pub fn scan(app: &AppHandle, device_id: &str) -> Result<ScanSummary, String> {
         .unwrap_or_else(|_| options.destination.clone());
     let receipts = state.with_db(|conn| db::backup_receipts(conn, device_id, &vault))?;
     let device = connected_device(device_id)?;
-    let scan = Source::connect(&device)?.scan(&options, &vault)?;
+    let scan = Source::connect(&device)?.scan(&vault)?;
     let warning = scan.warning();
     let mut files = scan.files;
     for file in &mut files {
@@ -252,7 +239,7 @@ fn transfer(
         .destination
         .canonicalize()
         .map_err(|e| format!("Cannot open the vault: {e}"))?;
-    let scan = source.scan(options, &root)?;
+    let scan = source.scan(&root)?;
     let warning = scan.warning();
     let files = select_files(scan.files, selected)?;
     if files.is_empty() {
@@ -260,7 +247,7 @@ fn transfer(
             return Err(warning);
         }
         if device.is_wpd {
-            return Err("No files are visible over USB. Unlock the device, allow file transfer, and check the backup filters.".into());
+            return Err("No photos or videos are visible over USB. Unlock the device and allow file transfer.".into());
         }
         return Ok(());
     }
@@ -305,8 +292,7 @@ fn transfer(
             let saved = match verified {
                 Some(verified) => verified,
                 None => {
-                    let target =
-                        destination_path(&vault.root, &device.name, file, &options.date_format);
+                    let target = destination_path(&vault.root, &device.name, file);
                     vault
                         .store(file.expected_size, &target, || source.reader(file))
                         .map_err(|e| e.to_string())?
@@ -316,6 +302,7 @@ fn transfer(
                 receipt.path == saved.path
                     && receipt.hash == saved.hash
                     && receipt.fingerprint == file.fingerprint
+                    && receipt.source_folder.as_deref() == Some(&file.source_folder)
             });
             if !same_receipt {
                 state.with_db(|conn| {
@@ -382,8 +369,6 @@ pub fn watch_devices(app: AppHandle) {
                     .unwrap_or(0)
                     .min(1440),
                 db::get_setting(conn, "destination_folder", ""),
-                db::get_setting(conn, "backup_all_files", "true"),
-                db::get_setting(conn, "include_videos", "true"),
             ))
         });
         let Ok(config) = config else { continue };
