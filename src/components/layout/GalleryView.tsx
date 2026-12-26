@@ -1,3 +1,4 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
 import React, { useState, useMemo } from "react";
 import { AnimatePresence } from "framer-motion";
 import {
@@ -28,6 +29,7 @@ export const GalleryView: React.FC = () => {
   const [deviceFilter, setDeviceFilter] = useState<string>("all");
   const [gridDensity, setGridDensity] = useState<"compact" | "normal">("normal");
   const [previewItemIndex, setPreviewItemIndex] = useState<number | null>(null);
+  const [visibleCount, setVisibleCount] = useState(120);
   const [copiedId, setCopiedId] = useState<number | null>(null);
 
   const formatBytes = (bytes: number) => {
@@ -43,7 +45,7 @@ export const GalleryView: React.FC = () => {
   };
 
   const isVideoFile = (path: string) => {
-    return /\.(mp4|mov|avi|mkv|webm)$/i.test(path);
+    return /\.(mp4|mov|avi|mkv|webm|3gp|3g2|m4v|mts|m2ts|mpeg|mpg|wmv|mod|ts)$/i.test(path);
   };
 
   // Unique devices in the gallery
@@ -75,7 +77,7 @@ export const GalleryView: React.FC = () => {
   const timelineGroups = useMemo(() => {
     const groups: { [key: string]: SyncedMediaItem[] } = {};
 
-    filteredItems.forEach((item) => {
+    filteredItems.slice(0, visibleCount).forEach((item) => {
       const date = item.media_created_at
         ? new Date(item.media_created_at)
         : new Date(item.synced_at);
@@ -90,7 +92,7 @@ export const GalleryView: React.FC = () => {
     });
 
     return groups;
-  }, [filteredItems]);
+  }, [filteredItems, visibleCount]);
 
   const handleCopyPath = (item: SyncedMediaItem) => {
     navigator.clipboard.writeText(item.local_path);
@@ -99,10 +101,12 @@ export const GalleryView: React.FC = () => {
     setTimeout(() => setCopiedId(null), 2000);
   };
 
-  const handleOpenInExplorer = (item: SyncedMediaItem) => {
-    const parentFolder = item.local_path.substring(0, item.local_path.lastIndexOf("\\"));
-    tauriApi.openPath(parentFolder || item.local_path);
-    addToast("Opening Vault Folder", parentFolder, "info");
+  const handleOpenInExplorer = async (item: SyncedMediaItem) => {
+    try {
+      await tauriApi.openPath(item.local_path);
+    } catch (error) {
+      addToast("Could not show file", String(error), "error");
+    }
   };
 
   // Convert SyncedMediaItem[] into DiscoveredMediaFile[] for preview modal
@@ -110,6 +114,9 @@ export const GalleryView: React.FC = () => {
     return filteredItems.map((item) => ({
       name: getFileName(item.local_path),
       source_path: item.local_path,
+      local_path: item.local_path,
+      is_media: true,
+      is_synced: true,
       file_size_bytes: item.file_size_bytes,
       created_at: item.media_created_at || item.synced_at,
       is_video: isVideoFile(item.local_path),
@@ -296,13 +303,14 @@ export const GalleryView: React.FC = () => {
                       className="p-3 flex flex-col gap-2.5 group relative cursor-pointer hover:-translate-y-1 transition-all duration-300"
                     >
                       <div className="relative aspect-square rounded-xl overflow-hidden bg-black/40 flex items-center justify-center">
-                        {/* Thumbnail */}
-                        <img
-                          src={`https://picsum.photos/seed/${item.id + 300}/300/300`}
-                          alt={fileName}
-                          className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                          loading="lazy"
-                        />
+                        {isVideo ? <Video size={32} className="text-content-secondary" /> : (
+                          <img
+                            src={convertFileSrc(item.local_path)}
+                            alt={fileName}
+                            className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                            loading="lazy"
+                          />
+                        )}
 
                         {/* Hover Overlay with Preview & Actions */}
                         <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex flex-col justify-between p-2.5 transition-opacity backdrop-blur-[1px]">
@@ -398,6 +406,12 @@ export const GalleryView: React.FC = () => {
       )}
 
       {/* Lightbox inspection modal */}
+      {visibleCount < filteredItems.length && (
+        <button onClick={() => setVisibleCount((count) => count + 120)} className="self-center px-5 py-2 rounded-xl bg-white/10 text-sm text-content-primary">
+          Show more files ({visibleCount} of {filteredItems.length})
+        </button>
+      )}
+
       <AnimatePresence>
         {previewItemIndex !== null && previewMediaList[previewItemIndex] && (
           <MediaPreviewModal

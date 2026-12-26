@@ -1,3 +1,4 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
 import React, { useState, useEffect } from "react";
 import { motion } from "framer-motion";
 import {
@@ -35,6 +36,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   onUnsync,
 }) => {
   const [zoom, setZoom] = useState(1);
+  const [unreadablePath, setUnreadablePath] = useState<string>();
 
   const currentItem = mediaList[currentIndex];
   const total = mediaList.length;
@@ -56,6 +58,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   // Keyboard navigation shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLMediaElement) return;
       if (e.key === "Escape") {
         onClose();
       } else if (e.key === "ArrowLeft") {
@@ -114,20 +117,26 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             className="w-full h-full flex items-center justify-center transition-transform duration-200"
             style={{ transform: `scale(${zoom})` }}
           >
-            {currentItem.is_video ? (
-              <div className="flex flex-col items-center gap-4 text-content-secondary">
-                <div className="w-20 h-20 rounded-full bg-white/10 flex items-center justify-center text-white">
-                  <Video size={36} />
-                </div>
-                <span className="text-sm font-medium">{currentItem.name}</span>
-                <span className="text-xs opacity-60">Video Preview Available on Local Storage</span>
-              </div>
+            {currentItem.local_path && unreadablePath !== currentItem.local_path ? (
+              currentItem.is_video ? (
+                <video key={currentItem.local_path} controls preload="metadata"
+                  src={convertFileSrc(currentItem.local_path)}
+                  onError={() => setUnreadablePath(currentItem.local_path)}
+                  className="max-w-full max-h-full"
+                />
+              ) : (
+                <img src={convertFileSrc(currentItem.local_path)} alt={currentItem.name}
+                  onError={() => setUnreadablePath(currentItem.local_path)}
+                  className="max-w-full max-h-full object-contain select-none"
+                />
+              )
             ) : (
-              <img
-                src={`https://picsum.photos/seed/${currentIndex + 120}/1200/800`}
-                alt={currentItem.name}
-                className="max-w-full max-h-full object-contain select-none"
-              />
+              <div className="flex flex-col items-center gap-4 text-content-secondary p-6 text-center">
+                {currentItem.is_video ? <Video size={36} /> : <ImageIcon size={36} />}
+                <span className="text-sm">{currentItem.local_path
+                  ? "This format can be opened from the vault in Windows Explorer."
+                  : "Device file details. Open backed-up media from the vault gallery."}</span>
+              </div>
             )}
           </div>
 
@@ -151,7 +160,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           )}
 
           {/* Zoom Controls */}
-          {!currentItem.is_video && (
+          {currentItem.local_path && !currentItem.is_video && unreadablePath !== currentItem.local_path && (
             <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 p-1.5 rounded-full bg-black/60 border border-white/10 backdrop-blur-md text-white text-xs z-20">
               <button
                 onClick={() => setZoom((z) => Math.max(z - 0.25, 0.5))}
@@ -192,7 +201,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             <div className="flex flex-col gap-1">
               <div className="flex items-center gap-2 text-content-accent text-xs font-medium">
                 {currentItem.is_video ? <Video size={14} /> : <ImageIcon size={14} />}
-                <span>{currentItem.is_video ? "Video Media" : "Photo Image"}</span>
+                <span>{currentItem.is_video ? "Video" : currentItem.is_media ? "Photo" : "File"}</span>
               </div>
               <h3 className="text-lg font-semibold text-content-primary break-all">
                 {currentItem.name}

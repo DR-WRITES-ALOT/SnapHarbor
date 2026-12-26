@@ -16,6 +16,8 @@ export interface DiscoveredMediaFile {
   file_size_bytes: number;
   created_at?: string;
   is_video: boolean;
+  is_media: boolean;
+  local_path?: string;
   is_synced?: boolean;
 }
 
@@ -25,9 +27,11 @@ export interface ScanSummary {
   unsynced_count: number;
   unsynced_bytes: number;
   files: DiscoveredMediaFile[];
+  warning?: string;
 }
 
 export interface SyncProgressEvent {
+  device_id: string;
   current_file: string;
   current_index: number;
   total_files: number;
@@ -37,7 +41,9 @@ export interface SyncProgressEvent {
   status: string;
   completed: boolean;
   error?: string;
-  synced_files?: string[];
+  copied: number;
+  already_backed_up: number;
+  failed: number;
 }
 
 export interface SyncedMediaItem {
@@ -68,8 +74,8 @@ export interface AppSettings {
   auto_sync_interval_mins: string;
   min_battery_threshold: string;
   sound_alerts_enabled: string;
-  delete_after_sync: string;
-  skip_duplicates: string;
+  backup_all_files: string;
+  start_at_login: string;
   include_videos: string;
   enable_notifications: string;
   minimize_to_tray: string;

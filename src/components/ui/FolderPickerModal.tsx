@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Folder, HardDrive, Check, X, FolderOpen } from "lucide-react";
+import { Folder, X, FolderOpen } from "lucide-react";
 import { useSync } from "../../context/SyncContext";
 
 interface FolderPickerModalProps {
@@ -10,41 +10,20 @@ interface FolderPickerModalProps {
 
 export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({ isOpen, onClose }) => {
   const { settings, updateSetting, addToast } = useSync();
-  const [selectedPath, setSelectedPath] = useState(settings.destination_folder);
+  const [draft, setSelectedPath] = useState<string>();
+  const selectedPath = draft ?? settings.destination_folder;
 
   if (!isOpen) return null;
-
-  const presets = [
-    {
-      title: "Pictures / SnapHarbor",
-      path: "C:\\Users\\Photos\\Pictures\\SnapHarbor",
-      icon: "pictures",
-    },
-    {
-      title: "Desktop / Photo_Vault",
-      path: "C:\\Users\\Photos\\Desktop\\Photo_Vault",
-      icon: "desktop",
-    },
-    {
-      title: "D: Drive / Backups / MediaVault",
-      path: "D:\\Backups\\MediaVault",
-      icon: "drive_d",
-    },
-    {
-      title: "E: Drive / ExternalArchive",
-      path: "E:\\External_Storage\\MediaArchive",
-      icon: "drive_e",
-    },
-  ];
 
   const handleSave = async () => {
     if (!selectedPath.trim()) {
       addToast("Invalid Path", "Please provide a valid folder path.", "warning");
       return;
     }
-    await updateSetting("destination_folder", selectedPath.trim());
-    addToast("Destination Updated", `Save folder set to ${selectedPath.trim()}`, "success");
-    onClose();
+    if (await updateSetting("destination_folder", selectedPath.trim())) {
+      setSelectedPath(undefined);
+      onClose();
+    }
   };
 
   return (
@@ -72,7 +51,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({ isOpen, on
                   Choose Save Destination
                 </h3>
                 <span className="text-xs text-content-secondary">
-                  Where photos and videos will be stored
+                  Where backup files will be stored
                 </span>
               </div>
             </div>
@@ -99,42 +78,6 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({ isOpen, on
                 placeholder="e.g. C:\Backups\SnapHarbor"
                 className="bg-transparent border-none outline-none text-xs font-mono text-content-primary w-full px-2"
               />
-            </div>
-          </div>
-
-          {/* Recommended Presets */}
-          <div className="flex flex-col gap-2">
-            <label className="text-xs font-medium text-content-secondary">
-              Quick Storage Presets
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {presets.map((preset) => {
-                const isSelected = selectedPath === preset.path;
-                return (
-                  <div
-                    key={preset.path}
-                    onClick={() => setSelectedPath(preset.path)}
-                    className={`p-3 rounded-2xl border text-left flex items-center justify-between transition-all cursor-pointer ${
-                      isSelected
-                        ? "bg-purple-500/20 border-purple-500/40 shadow-[0_0_15px_rgba(168,85,247,0.2)]"
-                        : "bg-white/[0.03] border-white/5 hover:bg-white/[0.06] hover:border-white/10"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <HardDrive size={16} className={isSelected ? "text-purple-300" : "text-content-secondary"} />
-                      <div className="flex flex-col min-w-0">
-                        <span className="text-xs font-medium text-content-primary truncate">
-                          {preset.title}
-                        </span>
-                        <span className="text-[10px] font-mono text-content-secondary truncate opacity-70">
-                          {preset.path}
-                        </span>
-                      </div>
-                    </div>
-                    {isSelected && <Check size={14} className="text-purple-400 shrink-0" />}
-                  </div>
-                );
-              })}
             </div>
           </div>
 

@@ -1,6 +1,6 @@
-use rusqlite::{params, Connection, Result};
+use rusqlite::{params, Connection, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncedMediaItem {
@@ -17,17 +17,6 @@ pub struct SyncedMediaItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NewSyncedMedia {
-    pub device_id: String,
-    pub remote_object_id: Option<String>,
-    pub remote_path: Option<String>,
-    pub local_path: String,
-    pub file_size_bytes: i64,
-    pub file_hash_sha256: String,
-    pub media_created_at: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageStats {
     pub total_files_synced: i64,
     pub total_bytes_synced: i64,
@@ -41,7 +30,7 @@ pub fn init_db(db_path: PathBuf) -> Result<Connection> {
     // Optimize SQLite
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = FULL;
          PRAGMA foreign_keys = ON;",
     )?;
 
@@ -77,7 +66,10 @@ pub fn init_db(db_path: PathBuf) -> Result<Connection> {
     )?;
 
     // Safe migration if is_favorite column does not exist
-    let _ = conn.execute("ALTER TABLE synced_media ADD COLUMN is_favorite INTEGER DEFAULT 0", ());
+    let _ = conn.execute(
+        "ALTER TABLE synced_media ADD COLUMN is_favorite INTEGER DEFAULT 0",
+        (),
+    );
 
     // Create indexes for fast lookup
     conn.execute(
@@ -102,6 +94,18 @@ pub fn init_db(db_path: PathBuf) -> Result<Connection> {
         (),
     )?;
 
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS backup_sources (
+            device_id TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            vault_root TEXT NOT NULL,
+            fingerprint TEXT,
+            media_id INTEGER NOT NULL REFERENCES synced_media(id) ON DELETE CASCADE,
+            PRIMARY KEY (device_id, source_path, vault_root)
+        );
+        DELETE FROM synced_media WHERE file_hash_sha256 GLOB 'sim_hash_*';",
+    )?;
+
     // Seed default settings if not existing
     seed_default_settings(&conn)?;
 
@@ -110,7 +114,7 @@ pub fn init_db(db_path: PathBuf) -> Result<Connection> {
 
 fn seed_default_settings(conn: &Connection) -> Result<()> {
     let default_destination = dirs_next_or_default();
-    
+
     let defaults = [
         ("destination_folder", default_destination.as_str()),
         ("organize_by_date", "true"),
@@ -119,8 +123,7 @@ fn seed_default_settings(conn: &Connection) -> Result<()> {
         ("auto_sync_interval_mins", "0"),
         ("min_battery_threshold", "20"),
         ("sound_alerts_enabled", "true"),
-        ("delete_after_sync", "false"),
-        ("skip_duplicates", "true"),
+        ("backup_all_files", "true"),
         ("include_videos", "true"),
         ("enable_notifications", "true"),
         ("minimize_to_tray", "true"),
@@ -183,48 +186,139 @@ pub fn register_or_update_device(
     Ok(())
 }
 
-pub fn is_file_synced(conn: &Connection, file_hash: &str) -> bool {
-    let mut stmt = match conn.prepare("SELECT 1 FROM synced_media WHERE file_hash_sha256 = ?1 LIMIT 1") {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-
-    stmt.exists(params![file_hash]).unwrap_or(false)
+pub struct BackupReceipt {
+    pub path: PathBuf,
+    pub hash: String,
+    pub bytes: u64,
+    pub fingerprint: Option<String>,
 }
 
-pub fn is_remote_path_or_hash_synced(conn: &Connection, device_id: &str, remote_path: &str) -> bool {
-    let mut stmt = match conn.prepare("SELECT 1 FROM synced_media WHERE device_id = ?1 AND remote_path = ?2 LIMIT 1") {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-
-    stmt.exists(params![device_id, remote_path]).unwrap_or(false)
+pub fn backup_receipts(
+    conn: &Connection,
+    device: &str,
+    vault: &Path,
+) -> Result<std::collections::HashMap<String, BackupReceipt>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_path, local_path, file_hash_sha256, file_size_bytes, fingerprint
+         FROM backup_sources JOIN synced_media ON media_id = id
+         WHERE backup_sources.device_id = ?1 AND vault_root = ?2",
+    )?;
+    let rows = stmt.query_map(params![device, vault.to_string_lossy()], |row| {
+        Ok((
+            row.get(0)?,
+            BackupReceipt {
+                path: PathBuf::from(row.get::<_, String>(1)?),
+                hash: row.get(2)?,
+                bytes: row.get(3)?,
+                fingerprint: row.get(4)?,
+            },
+        ))
+    })?;
+    rows.collect()
 }
 
-pub fn unsync_media_by_remote_path(conn: &Connection, device_id: &str, remote_path: &str) -> Result<usize> {
-    conn.execute(
-        "DELETE FROM synced_media WHERE device_id = ?1 AND remote_path = ?2",
+pub fn unsync_media_by_remote_path(
+    conn: &Connection,
+    device_id: &str,
+    remote_path: &str,
+) -> Result<usize> {
+    let transaction = conn.unchecked_transaction()?;
+    let aliases = transaction.execute(
+        "DELETE FROM backup_sources WHERE device_id = ?1 AND source_path = ?2",
         params![device_id, remote_path],
-    )
+    )?;
+    let records = transaction.execute(
+        "DELETE FROM synced_media WHERE device_id = ?1 AND remote_path = ?2
+         AND NOT EXISTS (SELECT 1 FROM backup_sources WHERE media_id = synced_media.id)",
+        params![device_id, remote_path],
+    )?;
+    transaction.commit()?;
+    Ok(aliases + records)
 }
 
-pub fn record_synced_file(conn: &Connection, item: &NewSyncedMedia) -> Result<i64> {
-    conn.execute(
-        "INSERT INTO synced_media (
-            device_id, remote_object_id, remote_path, local_path, 
-            file_size_bytes, file_hash_sha256, media_created_at, is_favorite
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+pub fn record_verified_file(
+    conn: &mut Connection,
+    device: &str,
+    vault: &Path,
+    source: &crate::sync_engine::DiscoveredMediaFile,
+    saved: &crate::sync_engine::VerifiedFile,
+) -> Result<()> {
+    let transaction = conn.transaction()?;
+    let path = saved.path.to_string_lossy();
+    let existing = {
+        let mut stmt = transaction.prepare(
+            "SELECT id, local_path FROM synced_media WHERE file_hash_sha256 = ?1
+             ORDER BY is_favorite DESC, id",
+        )?;
+        let candidates = stmt.query_map([&saved.hash], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut found = None;
+        for candidate in candidates {
+            let (id, name) = candidate?;
+            let candidate = Path::new(&name);
+            if candidate == saved.path
+                || candidate
+                    .canonicalize()
+                    .is_ok_and(|path| path == saved.path)
+            {
+                found = Some(id);
+                break;
+            }
+        }
+        found
+    };
+    let previous_receipt = transaction
+        .query_row(
+            "SELECT media_id FROM backup_sources JOIN synced_media ON media_id = id
+         WHERE backup_sources.device_id = ?1 AND source_path = ?2 AND vault_root = ?3
+         AND file_hash_sha256 = ?4",
+            params![
+                device,
+                source.source_path,
+                vault.to_string_lossy(),
+                saved.hash
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    let media_id = if let Some(id) = existing.or(previous_receipt) {
+        transaction.execute(
+            "UPDATE synced_media SET local_path = ?1, file_size_bytes = ?2 WHERE id = ?3",
+            params![path, saved.bytes, id],
+        )?;
+        id
+    } else {
+        transaction.execute(
+            "INSERT INTO synced_media (device_id, remote_object_id, remote_path, local_path,
+                file_size_bytes, file_hash_sha256, media_created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                device,
+                source.object_id,
+                source.source_path,
+                path,
+                saved.bytes,
+                saved.hash,
+                source.created_at
+            ],
+        )?;
+        transaction.last_insert_rowid()
+    };
+    transaction.execute(
+        "INSERT INTO backup_sources (device_id, source_path, vault_root, fingerprint, media_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(device_id, source_path, vault_root) DO UPDATE SET
+            fingerprint = excluded.fingerprint, media_id = excluded.media_id",
         params![
-            item.device_id,
-            item.remote_object_id,
-            item.remote_path,
-            item.local_path,
-            item.file_size_bytes,
-            item.file_hash_sha256,
-            item.media_created_at
+            device,
+            source.source_path,
+            vault.to_string_lossy(),
+            source.fingerprint,
+            media_id
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    transaction.commit()
 }
 
 pub fn toggle_favorite(conn: &Connection, media_id: i64) -> Result<bool> {
@@ -234,7 +328,9 @@ pub fn toggle_favorite(conn: &Connection, media_id: i64) -> Result<bool> {
     )?;
 
     let mut stmt = conn.prepare("SELECT is_favorite FROM synced_media WHERE id = ?1")?;
-    let fav: i32 = stmt.query_row(params![media_id], |row| row.get(0)).unwrap_or(0);
+    let fav: i32 = stmt
+        .query_row(params![media_id], |row| row.get(0))
+        .unwrap_or(0);
     Ok(fav == 1)
 }
 
@@ -251,14 +347,8 @@ pub fn get_synced_media(
     let mut query = String::from(
         "SELECT id, device_id, remote_path, local_path, file_size_bytes, file_hash_sha256, media_created_at, synced_at, deleted_from_phone, COALESCE(is_favorite, 0)
          FROM synced_media
-         WHERE 1=1 "
+         WHERE (?1 IS NULL OR device_id = ?1) "
     );
-
-    if let Some(dev) = device_id {
-        if !dev.is_empty() {
-            query.push_str(&format!(" AND device_id = '{}' ", dev.replace('\'', "''")));
-        }
-    }
 
     if favorites_only {
         query.push_str(" AND is_favorite = 1 ");
@@ -272,7 +362,7 @@ pub fn get_synced_media(
 
     let mut stmt = conn.prepare(&query)?;
 
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map([device_id.filter(|value| !value.is_empty())], |row| {
         let deleted_int: i32 = row.get(8)?;
         let fav_int: i32 = row.get(9)?;
         Ok(SyncedMediaItem {
@@ -289,13 +379,7 @@ pub fn get_synced_media(
         })
     })?;
 
-    let mut result = Vec::new();
-    for item in rows {
-        if let Ok(m) = item {
-            result.push(m);
-        }
-    }
-    Ok(result)
+    rows.collect()
 }
 
 pub fn clear_all_sync_history(conn: &Connection) -> Result<()> {
@@ -304,29 +388,28 @@ pub fn clear_all_sync_history(conn: &Connection) -> Result<()> {
 }
 
 pub fn get_storage_stats(conn: &Connection) -> Result<StorageStats> {
-    let total_files: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM synced_media",
-        (),
-        |row| row.get(0),
-    ).unwrap_or(0);
+    let total_files: i64 = conn
+        .query_row("SELECT COUNT(*) FROM synced_media", (), |row| row.get(0))
+        .unwrap_or(0);
 
-    let total_bytes: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(file_size_bytes), 0) FROM synced_media",
-        (),
-        |row| row.get(0),
-    ).unwrap_or(0);
+    let total_bytes: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(file_size_bytes), 0) FROM synced_media",
+            (),
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
 
     let total_devices: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM devices",
+        "SELECT COUNT(*) FROM (SELECT device_id FROM synced_media UNION SELECT device_id FROM backup_sources)",
         (),
         |row| row.get(0),
-    ).unwrap_or(0);
+    )?;
 
-    let last_sync: Option<String> = conn.query_row(
-        "SELECT MAX(synced_at) FROM synced_media",
-        (),
-        |row| row.get(0),
-    ).ok();
+    let last_sync: Option<String> =
+        conn.query_row("SELECT MAX(synced_at) FROM synced_media", (), |row| {
+            row.get(0)
+        })?;
 
     Ok(StorageStats {
         total_files_synced: total_files,
@@ -334,4 +417,46 @@ pub fn get_storage_stats(conn: &Connection) -> Result<StorageStats> {
         total_devices_connected: total_devices,
         last_sync_timestamp: last_sync,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync_engine::{DiscoveredMediaFile, VerifiedFile};
+
+    #[test]
+    fn identical_sources_share_one_vault_file_and_keep_individual_receipts() {
+        let mut conn = init_db(PathBuf::from(":memory:")).unwrap();
+        register_or_update_device(&conn, "phone", "Phone", None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let saved = VerifiedFile {
+            path: root.join("backup.jpg"),
+            hash: "verified_hash".into(),
+            bytes: 4,
+            copied: false,
+        };
+        let mut source = DiscoveredMediaFile {
+            name: "first.jpg".into(),
+            source_path: "DCIM/first.jpg".into(),
+            file_size_bytes: 4,
+            created_at: None,
+            is_video: false,
+            is_media: true,
+            is_synced: false,
+            expected_size: Some(4),
+            fingerprint: Some("date".into()),
+            object_id: None,
+        };
+        record_verified_file(&mut conn, "phone", root, &source, &saved).unwrap();
+        source.source_path = "Download/second.jpg".into();
+        record_verified_file(&mut conn, "phone", root, &source, &saved).unwrap();
+        assert_eq!(get_storage_stats(&conn).unwrap().total_files_synced, 1);
+        assert_eq!(backup_receipts(&conn, "phone", root).unwrap().len(), 2);
+        unsync_media_by_remote_path(&conn, "phone", "DCIM/first.jpg").unwrap();
+        assert_eq!(get_storage_stats(&conn).unwrap().total_files_synced, 1);
+        assert_eq!(backup_receipts(&conn, "phone", root).unwrap().len(), 1);
+        clear_all_sync_history(&conn).unwrap();
+        assert!(backup_receipts(&conn, "phone", root).unwrap().is_empty());
+    }
 }

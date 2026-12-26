@@ -20,82 +20,40 @@ import {
   Eye,
   Camera,
   Filter,
+  File,
   RotateCcw,
 } from "lucide-react";
 import { GlassCard } from "../ui/GlassCard";
 import { MediaPreviewModal } from "../ui/MediaPreviewModal";
 import { FolderPickerModal } from "../ui/FolderPickerModal";
+import { tauriApi } from "../../services/tauriApi";
 import { useSync } from "../../context/SyncContext";
-import type { DeviceInfo } from "../../types";
 
 interface DashboardProps {
   onNavigateToSettings?: () => void;
 }
 
-const simulatedDevicePresets: DeviceInfo[] = [
-  {
-    id: "galaxy_s23_ultra",
-    name: "Samsung Galaxy S23 Ultra",
-    manufacturer: "Samsung Electronics",
-    is_wpd: true,
-    is_connected: true,
-    total_space_bytes: 512_000_000_000,
-    free_space_bytes: 142_500_000_000,
-    battery_level: 88,
-  },
-  {
-    id: "iphone_15_pro",
-    name: "Apple iPhone 15 Pro Max",
-    manufacturer: "Apple Inc.",
-    is_wpd: true,
-    is_connected: true,
-    total_space_bytes: 256_000_000_000,
-    free_space_bytes: 78_400_000_000,
-    battery_level: 94,
-  },
-  {
-    id: "sony_alpha_sd",
-    name: "Sony Alpha A7 IV (SD Card)",
-    manufacturer: "Sony Corporation",
-    mount_path: "E:\\DCIM",
-    is_wpd: false,
-    is_connected: true,
-    total_space_bytes: 128_000_000_000,
-    free_space_bytes: 42_200_000_000,
-  },
-  {
-    id: "gopro_hero_12",
-    name: "GoPro Hero 12 Black",
-    manufacturer: "GoPro Inc.",
-    mount_path: "F:\\DCIM\\100GOPRO",
-    is_wpd: false,
-    is_connected: true,
-    total_space_bytes: 64_000_000_000,
-    free_space_bytes: 18_600_000_000,
-    battery_level: 72,
-  },
-];
-
 export const Dashboard: React.FC<DashboardProps> = () => {
   const {
+    devices,
     selectedDevice,
+    setSelectedDevice,
     settings,
     scanSummary,
     isScanning,
     isSyncing,
     syncProgress,
-    processedFileNames,
+    scanError,
     startSync,
     refreshDevices,
-    addSimulatedDevice,
-    addToast,
     unsyncMedia,
   } = useSync();
 
   const [searchQuery, setSearchQuery] = useState("");
   const [mediaFilter, setMediaFilter] = useState<"all" | "unsynced" | "photos" | "videos">("all");
   const [showDeviceDropdown, setShowDeviceDropdown] = useState(false);
-  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set());
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [page, setPage] = useState(0);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [showFolderPicker, setShowFolderPicker] = useState(false);
 
@@ -110,81 +68,57 @@ export const Dashboard: React.FC<DashboardProps> = () => {
   const filteredMedia = useMemo(() => {
     if (!scanSummary?.files) return [];
     return scanSummary.files.filter((item) => {
-      const isSynced = item.is_synced || processedFileNames.has(item.name);
+      const isSynced = item.is_synced;
       const matchesSearch = item.name.toLowerCase().includes(searchQuery.toLowerCase());
 
       let matchesFilter = true;
       if (mediaFilter === "unsynced") matchesFilter = !isSynced;
-      if (mediaFilter === "photos") matchesFilter = !item.is_video;
+      if (mediaFilter === "photos") matchesFilter = item.is_media && !item.is_video;
       if (mediaFilter === "videos") matchesFilter = item.is_video;
 
       return matchesSearch && matchesFilter;
     });
-  }, [scanSummary, searchQuery, mediaFilter, processedFileNames]);
+  }, [scanSummary, searchQuery, mediaFilter]);
 
-  // Indices of unsynced items within filteredMedia
-  const unsyncedIndices = useMemo(() => {
-    return filteredMedia
-      .map((item, idx) => (!item.is_synced && !processedFileNames.has(item.name) ? idx : -1))
-      .filter((idx) => idx !== -1);
-  }, [filteredMedia, processedFileNames]);
+  const unsyncedFiles = useMemo(() => filteredMedia.filter((item) => !item.is_synced), [filteredMedia]);
+  const allUnsyncedSelected = unsyncedFiles.length > 0
+    && unsyncedFiles.every((item) => selectedPaths.has(item.source_path));
 
-  const allUnsyncedSelected =
-    unsyncedIndices.length > 0 && unsyncedIndices.every((idx) => selectedIndices.has(idx));
+  useEffect(() => {
+    setSelectedPaths(new Set());
+    setPreviewIndex(null);
+  }, [selectedDevice?.id, scanSummary]);
 
-  const toggleSelectIndex = (idx: number) => {
-    const item = filteredMedia[idx];
-    if (!item) return;
+  useEffect(() => { setPage(0); }, [mediaFilter, searchQuery, scanSummary]);
 
-    const isSynced = item.is_synced || processedFileNames.has(item.name);
-    if (isSynced) {
-      addToast(
-        "Already Backed Up",
-        `"${item.name}" is already safely stored in your vault.`,
-        "info"
-      );
-      return;
-    }
-
-    setSelectedIndices((prev) => {
-      const next = new Set(prev);
-      if (next.has(idx)) {
-        next.delete(idx);
-      } else {
-        next.add(idx);
-      }
+  const toggleSelectIndex = (index: number) => {
+    const item = filteredMedia[index];
+    if (!item || item.is_synced) return;
+    setSelectedPaths((previous) => {
+      const next = new Set(previous);
+      if (next.has(item.source_path)) next.delete(item.source_path);
+      else next.add(item.source_path);
       return next;
     });
   };
 
   const toggleSelectAll = () => {
-    if (allUnsyncedSelected) {
-      setSelectedIndices(new Set());
-    } else {
-      setSelectedIndices(new Set(unsyncedIndices));
-    }
+    setSelectedPaths((previous) => {
+      const next = new Set(previous);
+      for (const item of unsyncedFiles) {
+        if (allUnsyncedSelected) next.delete(item.source_path);
+        else next.add(item.source_path);
+      }
+      return next;
+    });
   };
 
   const handleSyncClick = () => {
-    if (selectedIndices.size > 0) {
-      const selectedFiles = Array.from(selectedIndices)
-        .map((idx) => filteredMedia[idx])
-        .filter((f) => f && !f.is_synced && !processedFileNames.has(f.name));
-
-      if (selectedFiles.length === 0) {
-        addToast(
-          "Already Backed Up",
-          "All selected items are already backed up in your vault.",
-          "info"
-        );
-        setSelectedIndices(new Set());
-        return;
-      }
-
-      startSync(selectedFiles);
-      setSelectedIndices(new Set());
+    if (selectedPaths.size > 0) {
+      const selected = scanSummary?.files.filter((file) => selectedPaths.has(file.source_path));
+      if (selected?.length) void startSync(selected);
     } else {
-      startSync();
+      void startSync();
     }
   };
 
@@ -198,11 +132,16 @@ export const Dashboard: React.FC<DashboardProps> = () => {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isSyncing, selectedDevice, selectedIndices, filteredMedia]);
+  }, [isSyncing, selectedDevice, selectedPaths, scanSummary, startSync]);
+
+  const [stopping, setStopping] = useState(false);
+  useEffect(() => { if (!isSyncing) setStopping(false); }, [isSyncing]);
 
   const currentPercent = syncProgress?.percent ?? 0;
   const unsyncedCount = scanSummary?.unsynced_count ?? 0;
-  const isAllSynced = Boolean(!isScanning && scanSummary && unsyncedCount === 0);
+  const pageSize = 120;
+  const pageCount = Math.ceil(filteredMedia.length / pageSize);
+  const currentPage = Math.min(page, Math.max(0, pageCount - 1));
 
   return (
     <div className="w-full h-full overflow-y-auto min-h-0 flex-1 p-6 sm:p-10 relative z-10 flex flex-col gap-8 select-none overscroll-contain pb-20">
@@ -215,7 +154,7 @@ export const Dashboard: React.FC<DashboardProps> = () => {
           <p className="text-sm text-content-secondary mt-1">
             {isScanning
               ? "Scanning connected storage for media..."
-              : isAllSynced
+              : (scanSummary?.total_discovered ? unsyncedCount === 0 : false)
               ? "All photos and videos from this device are backed up in your vault."
               : `${unsyncedCount} new unsynced item${unsyncedCount === 1 ? "" : "s"} ready for backup`}
           </p>
@@ -225,22 +164,22 @@ export const Dashboard: React.FC<DashboardProps> = () => {
           {/* Select All / Deselect Toggle for Unsynced Items */}
           <button
             onClick={toggleSelectAll}
-            disabled={unsyncedIndices.length === 0}
+            disabled={unsyncedFiles.length === 0}
             className={`px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-2 transition-all cursor-pointer ${
               allUnsyncedSelected
                 ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-400"
-                : unsyncedIndices.length === 0
+                : unsyncedFiles.length === 0
                 ? "opacity-50 cursor-not-allowed bg-white/[0.02] border-white/5 text-content-secondary"
                 : "bg-white/[0.04] border-white/10 text-content-secondary hover:text-content-primary hover:bg-white/[0.08]"
             }`}
           >
             {allUnsyncedSelected ? <CheckSquare size={14} /> : <Square size={14} />}
             <span>
-              {unsyncedIndices.length === 0
+              {unsyncedFiles.length === 0
                 ? "All Backed Up"
                 : allUnsyncedSelected
                 ? "Deselect Unsynced"
-                : `Select All Unsynced (${unsyncedIndices.length})`}
+                : `Select All Unsynced (${unsyncedFiles.length})`}
             </span>
           </button>
 
@@ -331,7 +270,7 @@ export const Dashboard: React.FC<DashboardProps> = () => {
                     <HardDrive size={14} />{" "}
                     {selectedDevice?.free_space_bytes
                       ? `${formatBytes(selectedDevice.free_space_bytes)} free`
-                      : "Ready to sync"}
+                      : selectedDevice ? "USB file access" : "Connect a phone or SD card"}
                   </span>
                 </span>
               </div>
@@ -355,16 +294,16 @@ export const Dashboard: React.FC<DashboardProps> = () => {
           {showDeviceDropdown && (
             <div className="absolute top-full left-0 right-0 mt-2 p-3 rounded-2xl bg-[#121226]/95 border border-white/15 backdrop-blur-xl shadow-2xl z-50 flex flex-col gap-2">
               <span className="text-[10px] font-semibold uppercase tracking-wider text-content-secondary px-2">
-                Available & Simulated Devices
+                Connected devices
               </span>
               <div className="flex flex-col gap-1 max-h-60 overflow-y-auto">
-                {simulatedDevicePresets.map((preset) => {
+                {devices.map((preset) => {
                   const isSelected = selectedDevice?.id === preset.id;
                   return (
                     <button
                       key={preset.id}
                       onClick={() => {
-                        addSimulatedDevice(preset);
+                        setSelectedDevice(preset);
                         setShowDeviceDropdown(false);
                       }}
                       className={`p-2.5 rounded-xl text-left text-xs transition-colors flex items-center justify-between cursor-pointer ${
@@ -378,7 +317,7 @@ export const Dashboard: React.FC<DashboardProps> = () => {
                         <div className="flex flex-col">
                           <span className="font-medium">{preset.name}</span>
                           <span className="text-[10px] opacity-70">
-                            {preset.mount_path ? `Drive: ${preset.mount_path}` : "MTP Storage"} • {formatBytes(preset.free_space_bytes || 0)} free
+                            {preset.mount_path ? `Drive ${preset.mount_path}` : "USB file transfer"}{preset.free_space_bytes != null && ` · ${formatBytes(preset.free_space_bytes)} free`}
                           </span>
                         </div>
                       </div>
@@ -427,38 +366,41 @@ export const Dashboard: React.FC<DashboardProps> = () => {
         <div className="flex items-center gap-4 flex-wrap">
           <button
             onClick={handleSyncClick}
-            disabled={Boolean(isSyncing || !selectedDevice || (isAllSynced && selectedIndices.size === 0))}
+            disabled={Boolean(isSyncing || !selectedDevice)}
             title="Shortcut: Ctrl+Enter"
             className={`px-8 py-3.5 rounded-full flex items-center gap-3 font-medium transition-all shadow-[0_0_25px_rgba(59,130,246,0.25)] cursor-pointer ${
-              isAllSynced && selectedIndices.size === 0
-                ? "bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 cursor-default shadow-[0_0_20px_rgba(16,185,129,0.2)]"
-                : "bg-content-accent/20 hover:bg-content-accent/30 border border-content-accent/30 text-content-primary"
+              "bg-content-accent/20 hover:bg-content-accent/30 border border-content-accent/30 text-content-primary"
             } ${isSyncing || !selectedDevice ? "opacity-70 cursor-not-allowed" : ""}`}
           >
             {isSyncing ? (
               <Loader2 size={20} className="text-blue-400 animate-spin" />
-            ) : isAllSynced && selectedIndices.size === 0 ? (
-              <CheckCircle2 size={20} className="text-emerald-400" />
             ) : (
               <CloudUpload size={20} className="text-blue-400" />
             )}
             <span>
               {isSyncing
-                ? "Syncing Media..."
-                : selectedIndices.size > 0
-                ? `Sync Selected (${selectedIndices.size} Items)`
-                : isAllSynced
-                ? "All Media Backed Up"
-                : `Start 1-Click Sync (${unsyncedCount} New)`}
+                ? "Backing up…"
+                : selectedPaths.size > 0
+                ? `Back Up Selected (${selectedPaths.size} Items)`
+                : "Back Up Device"}
             </span>
           </button>
 
-          {selectedIndices.size > 0 && (
+          {selectedPaths.size > 0 && (
             <button
-              onClick={() => setSelectedIndices(new Set())}
+              onClick={() => setSelectedPaths(new Set())}
               className="px-4 py-2 rounded-xl text-xs text-content-secondary hover:text-content-primary bg-white/5 hover:bg-white/10 transition-colors cursor-pointer"
             >
-              Clear Selection ({selectedIndices.size})
+              Clear Selection ({selectedPaths.size})
+            </button>
+          )}
+
+          {isSyncing && (
+            <button onClick={() => {
+              setStopping(true);
+              tauriApi.cancelSync().catch(() => setStopping(false));
+            }} disabled={stopping} className="px-4 py-2 rounded-xl text-xs bg-white/10 text-content-primary">
+              {stopping ? "Stopping…" : "Stop backup"}
             </button>
           )}
 
@@ -485,17 +427,28 @@ export const Dashboard: React.FC<DashboardProps> = () => {
         </div>
       </div>
 
-      {/* Media Grid */}
+      {(scanError || scanSummary?.warning || syncProgress?.error) && (
+        <p role="alert" className="text-sm text-rose-300 break-words">
+          {syncProgress?.error || scanError || scanSummary?.warning}
+        </p>
+      )}
+      {syncProgress?.completed && !syncProgress.error && syncProgress.total_files > 0 && (
+        <p role="status" className="text-sm text-emerald-400">
+          {syncProgress.copied} saved · {syncProgress.already_backed_up} already in the vault
+        </p>
+      )}
+
+      {/* Device files */}
       <div className="flex flex-col gap-4 mt-2 pb-16">
         <div className="flex items-center justify-between">
           <h2 className="text-xl font-medium text-content-primary flex items-center gap-2">
-            Discovered Media{" "}
+            Discovered files{" "}
             <span className="text-content-secondary font-normal text-sm">
               ({filteredMedia.length} {filteredMedia.length === 1 ? "Item" : "Items"})
             </span>
           </h2>
           <span className="text-xs text-content-secondary">
-            {unsyncedCount} unsynced • Total: {formatBytes(scanSummary?.total_bytes || 0)}
+            {unsyncedCount} unsynced · Total: {formatBytes(scanSummary?.total_bytes || 0)}
           </span>
         </div>
 
@@ -504,28 +457,33 @@ export const Dashboard: React.FC<DashboardProps> = () => {
             {isScanning ? (
               <div className="flex flex-col items-center gap-2">
                 <Loader2 size={28} className="animate-spin text-content-accent" />
-                <span>Scanning connected device for photos and videos...</span>
+                <span>Scanning connected device…</span>
               </div>
-            ) : mediaFilter === "unsynced" ? (
+            ) : !selectedDevice ? (
+              <span>Connect your phone, unlock it, and select File transfer or Trust This Computer.</span>
+            ) : scanError ? (
+              <span>Refresh the device after allowing USB file access.</span>
+            ) : mediaFilter === "unsynced" && scanSummary?.total_discovered ? (
               <div className="flex flex-col items-center gap-2">
                 <CheckCircle2 size={32} className="text-emerald-400" />
                 <span className="text-content-primary font-medium">All Media Synchronized</span>
                 <span className="text-xs">No unsynced files remain on this device.</span>
               </div>
             ) : (
-              <span>No media matches the current filter or search criteria.</span>
+              <span>No files match the current filter or search criteria.</span>
             )}
           </GlassCard>
         ) : (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
-            {filteredMedia.map((item, idx) => {
-              const isSelected = selectedIndices.has(idx);
-              const isItemSynced = item.is_synced || processedFileNames.has(item.name);
+            {filteredMedia.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map((item, offset) => {
+              const idx = currentPage * pageSize + offset;
+              const isSelected = selectedPaths.has(item.source_path);
+              const isItemSynced = item.is_synced;
               const isCurrent = isSyncing && syncProgress?.current_file === item.name;
 
               return (
                 <GlassCard
-                  key={item.name}
+                  key={item.source_path}
                   onClick={() => {
                     if (isItemSynced) {
                       setPreviewIndex(idx);
@@ -544,13 +502,9 @@ export const Dashboard: React.FC<DashboardProps> = () => {
                   }`}
                 >
                   <div className="relative aspect-square rounded-xl overflow-hidden bg-black/40 flex items-center justify-center">
-                    {/* Media thumbnail */}
-                    <img
-                      src={`https://picsum.photos/seed/${idx + 120}/300/300`}
-                      alt={item.name}
-                      className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                      loading="lazy"
-                    />
+                    {item.is_video ? <Video size={34} className="text-content-secondary" />
+                      : item.is_media ? <ImageIcon size={34} className="text-content-secondary" />
+                      : <File size={34} className="text-content-secondary" />}
 
                     {/* Hover Overlay with Preview */}
                     <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity backdrop-blur-[1px] cursor-pointer z-10">
@@ -561,7 +515,7 @@ export const Dashboard: React.FC<DashboardProps> = () => {
                         }}
                         className="px-3.5 py-1.5 rounded-full bg-white/20 hover:bg-white/30 backdrop-blur-md text-xs font-medium text-white flex items-center gap-1.5 shadow-lg cursor-pointer"
                       >
-                        <Eye size={13} /> Preview
+                        <Eye size={13} /> Details
                       </div>
                     </div>
 
@@ -641,7 +595,15 @@ export const Dashboard: React.FC<DashboardProps> = () => {
         )}
       </div>
 
-      {/* Full Media Preview Modal */}
+      {pageCount > 1 && (
+        <div className="flex items-center justify-center gap-4 text-sm text-content-secondary">
+          <button onClick={() => setPage(currentPage - 1)} disabled={currentPage === 0} className="disabled:opacity-40">Previous</button>
+          <span>Page {currentPage + 1} of {pageCount}</span>
+          <button onClick={() => setPage(currentPage + 1)} disabled={currentPage + 1 >= pageCount} className="disabled:opacity-40">Next</button>
+        </div>
+      )}
+
+      {/* File details */}
       <AnimatePresence>
         {previewIndex !== null && filteredMedia[previewIndex] && (
           <MediaPreviewModal
@@ -650,7 +612,7 @@ export const Dashboard: React.FC<DashboardProps> = () => {
             currentIndex={previewIndex}
             onClose={() => setPreviewIndex(null)}
             onSelectIndex={setPreviewIndex}
-            isSelected={selectedIndices.has(previewIndex)}
+            isSelected={selectedPaths.has(filteredMedia[previewIndex].source_path)}
             onToggleSelect={toggleSelectIndex}
             onUnsync={(item) => {
               if (selectedDevice) {

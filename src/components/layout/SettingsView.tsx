@@ -19,13 +19,14 @@ import { useSync } from "../../context/SyncContext";
 
 export const SettingsView: React.FC = () => {
   const { settings, updateSetting, clearHistory, openDestinationFolder } = useSync();
-  const [folderInput, setFolderInput] = useState(settings.destination_folder);
+  const [folderDraft, setFolderInput] = useState<string>();
+  const folderInput = folderDraft ?? settings.destination_folder;
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
 
   const handleSaveDestination = async () => {
-    if (folderInput.trim()) {
-      await updateSetting("destination_folder", folderInput.trim());
+    if (folderInput.trim() && await updateSetting("destination_folder", folderInput.trim())) {
+      setFolderInput(undefined);
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 2500);
     }
@@ -88,7 +89,7 @@ export const SettingsView: React.FC = () => {
               <div>
                 <h2 className="text-base font-medium text-content-primary">Default Backup Destination</h2>
                 <p className="text-xs text-content-secondary">
-                  Where imported photos and videos will be saved on your Windows PC.
+                  Where backup files will be saved on your Windows PC.
                 </p>
               </div>
             </div>
@@ -191,7 +192,7 @@ export const SettingsView: React.FC = () => {
               <div>
                 <h3 className="text-sm font-medium text-content-primary">Auto-Sync on Device Plug-In</h3>
                 <p className="text-xs text-content-secondary">
-                  Automatically start backing up media the moment a phone or SD card is connected.
+                  Back up connected phones and SD cards when Windows can read them.
                 </p>
               </div>
             </div>
@@ -225,7 +226,7 @@ export const SettingsView: React.FC = () => {
               <div>
                 <h3 className="text-sm font-medium text-content-primary">Periodic Sync Interval</h3>
                 <p className="text-xs text-content-secondary">
-                  Automatically re-check connected devices for newly captured photos in the background.
+                  Automatically re-check connected devices for new or changed files in the background.
                 </p>
               </div>
             </div>
@@ -234,7 +235,7 @@ export const SettingsView: React.FC = () => {
               onChange={(e) => updateSetting("auto_sync_interval_mins", e.target.value)}
               className="bg-[#121226] border border-white/10 rounded-xl px-3 py-1.5 text-xs text-content-primary outline-none cursor-pointer"
             >
-              <option value="0">Disabled (Manual Only)</option>
+              <option value="0">Disabled</option>
               <option value="15">Every 15 Minutes</option>
               <option value="30">Every 30 Minutes</option>
               <option value="60">Every 1 Hour</option>
@@ -281,7 +282,7 @@ export const SettingsView: React.FC = () => {
               <div>
                 <h3 className="text-sm font-medium text-content-primary">Audio Feedback Chimes</h3>
                 <p className="text-xs text-content-secondary">
-                  Play harmonic audio chimes on device recognition and sync completion.
+                  Play a chime when a backup saves new files.
                 </p>
               </div>
             </div>
@@ -312,9 +313,9 @@ export const SettingsView: React.FC = () => {
               <Shield size={20} />
             </div>
             <div>
-              <h2 className="text-base font-medium text-content-primary">Media Integrity & Filtering</h2>
+              <h2 className="text-base font-medium text-content-primary">Files to Back Up</h2>
               <p className="text-xs text-content-secondary">
-                Deduplication algorithms and file type filters.
+                Identical files share one copy in the vault.
               </p>
             </div>
           </div>
@@ -322,22 +323,22 @@ export const SettingsView: React.FC = () => {
           {/* Deduplication */}
           <div className="flex items-center justify-between">
             <div>
-              <h3 className="text-sm font-medium text-content-primary">Smart SHA-256 Deduplication</h3>
+              <h3 className="text-sm font-medium text-content-primary">Back Up All USB-Visible Files</h3>
               <p className="text-xs text-content-secondary">
-                Skip importing files that have already been backed up into SQLite database.
+                Include documents, audio, and other files alongside photos and videos.
               </p>
             </div>
             <button
               onClick={() =>
-                updateSetting("skip_duplicates", settings.skip_duplicates === "true" ? "false" : "true")
+                updateSetting("backup_all_files", settings.backup_all_files === "true" ? "false" : "true")
               }
               className={`w-12 h-6 rounded-full transition-colors relative cursor-pointer ${
-                settings.skip_duplicates === "true" ? "bg-emerald-500" : "bg-white/20"
+                settings.backup_all_files === "true" ? "bg-emerald-500" : "bg-white/20"
               }`}
             >
               <div
                 className={`w-4 h-4 rounded-full bg-white transition-transform absolute top-1 ${
-                  settings.skip_duplicates === "true" ? "left-7" : "left-1"
+                  settings.backup_all_files === "true" ? "left-7" : "left-1"
                 }`}
               />
             </button>
@@ -350,7 +351,7 @@ export const SettingsView: React.FC = () => {
             <div>
               <h3 className="text-sm font-medium text-content-primary">Include Video Recordings</h3>
               <p className="text-xs text-content-secondary">
-                Synchronize MP4, MOV, MKV, and AVI video recordings alongside photos.
+                Include video recordings in the backup.
               </p>
             </div>
             <button
@@ -383,6 +384,24 @@ export const SettingsView: React.FC = () => {
               </p>
             </div>
           </div>
+
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <h3 className="text-sm font-medium text-content-primary">Start at Windows Sign-In</h3>
+              <p className="text-xs text-content-secondary">Keep SnapHarbor in the tray so automatic backups can run.</p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="Start at Windows sign-in"
+              aria-checked={settings.start_at_login === "true"}
+              onClick={() => updateSetting("start_at_login", settings.start_at_login === "true" ? "false" : "true")}
+              className={`w-12 h-6 rounded-full relative cursor-pointer ${settings.start_at_login === "true" ? "bg-cyan-500" : "bg-white/20"}`}
+            >
+              <span className={`w-4 h-4 rounded-full bg-white absolute top-1 ${settings.start_at_login === "true" ? "left-7" : "left-1"}`} />
+            </button>
+          </div>
+          <div className="h-px bg-white/5" />
 
           {/* Minimize to Tray */}
           <div className="flex items-center justify-between">

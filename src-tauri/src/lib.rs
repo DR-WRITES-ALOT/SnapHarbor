@@ -1,34 +1,82 @@
+mod backup;
 mod db;
 mod sync_engine;
 mod wpd;
 
-use db::{NewSyncedMedia, StorageStats, SyncedMediaItem};
+use db::{StorageStats, SyncedMediaItem};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use sync_engine::{
-    calculate_file_sha256, copy_media_file_safe, generate_destination_path,
-    scan_directory_media, DiscoveredMediaFile, ScanSummary, SyncProgressEvent,
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
 };
+use sync_engine::{ScanSummary, SyncProgressEvent};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
-use tauri_plugin_notification::NotificationExt;
-use wpd::{DeviceInfo, WpdManager};
+use tauri_plugin_opener::OpenerExt;
+use wpd::DeviceInfo;
 
 // Shared application state
 pub struct AppState {
-    pub db_conn: Mutex<Option<rusqlite::Connection>>,
+    db_conn: Mutex<Option<rusqlite::Connection>>,
+    backup: Mutex<()>,
+    device_io: Mutex<()>,
+    cancel_backup: AtomicBool,
+    instance: Mutex<Option<std::fs::File>>,
+}
+
+impl AppState {
+    fn with_db<T>(
+        &self,
+        operation: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, String> {
+        let mut guard = self.db_conn.lock().map_err(|e| e.to_string())?;
+        operation(guard.as_mut().ok_or("Database not initialized")?).map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
-fn get_devices() -> Vec<DeviceInfo> {
-    match WpdManager::new() {
-        Ok(mgr) => mgr.get_connected_devices(),
-        Err(_) => Vec::new(),
+async fn get_devices() -> Result<Vec<DeviceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(wpd::get_connected_devices)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+fn startup_key() -> std::io::Result<winreg::RegKey> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+    winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        KEY_READ | KEY_WRITE,
+    )
+}
+
+#[cfg(windows)]
+fn set_start_at_login(enabled: bool) -> std::io::Result<()> {
+    let key = startup_key()?;
+    if enabled {
+        let exe = std::env::current_exe()?;
+        key.set_value("SnapHarbor", &format!("\"{}\" --background", exe.display()))
+    } else {
+        match key.delete_value("SnapHarbor") {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
+}
+
+fn starts_at_login() -> bool {
+    #[cfg(windows)]
+    {
+        startup_key()
+            .and_then(|key| key.get_value::<String, _>("SnapHarbor"))
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 #[tauri::command]
@@ -44,8 +92,7 @@ fn get_app_settings(state: State<'_, AppState>) -> Result<HashMap<String, String
         "auto_sync_interval_mins",
         "min_battery_threshold",
         "sound_alerts_enabled",
-        "delete_after_sync",
-        "skip_duplicates",
+        "backup_all_files",
         "include_videos",
         "enable_notifications",
         "minimize_to_tray",
@@ -57,11 +104,31 @@ fn get_app_settings(state: State<'_, AppState>) -> Result<HashMap<String, String
         map.insert(k.to_string(), val);
     }
 
+    map.insert("start_at_login".into(), starts_at_login().to_string());
     Ok(map)
 }
 
 #[tauri::command]
-fn update_app_setting(state: State<'_, AppState>, key: String, value: String) -> Result<bool, String> {
+fn update_app_setting(
+    state: State<'_, AppState>,
+    key: String,
+    value: String,
+) -> Result<bool, String> {
+    if key == "destination_folder" {
+        let path = std::path::Path::new(&value);
+        if !path.is_absolute() || path.parent().is_none() {
+            return Err("Choose a dedicated, absolute folder for the vault.".into());
+        }
+    }
+    if key == "start_at_login" {
+        #[cfg(windows)]
+        {
+            set_start_at_login(value == "true").map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        #[cfg(not(windows))]
+        return Err("Start at sign-in is only available on Windows.".into());
+    }
     let lock = state.db_conn.lock().map_err(|e| e.to_string())?;
     let conn = lock.as_ref().ok_or("Database not initialized")?;
 
@@ -89,28 +156,71 @@ fn get_recent_media(
 }
 
 #[tauri::command]
-fn get_vault_gallery(
-    state: State<'_, AppState>,
-    limit: Option<usize>,
+async fn get_vault_gallery(
+    app: AppHandle,
     device_id: Option<String>,
     favorites_only: Option<bool>,
 ) -> Result<Vec<SyncedMediaItem>, String> {
-    let lock = state.db_conn.lock().map_err(|e| e.to_string())?;
-    let conn = lock.as_ref().ok_or("Database not initialized")?;
-
-    db::get_synced_media(
-        conn,
-        limit,
-        device_id.as_deref(),
-        favorites_only.unwrap_or(false),
-    ).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut records = state.with_db(|conn| {
+            db::get_synced_media(
+                conn,
+                None,
+                device_id.as_deref(),
+                favorites_only.unwrap_or(false),
+            )
+        })?;
+        let scope = app.asset_protocol_scope();
+        let mut seen = std::collections::HashSet::new();
+        records.retain_mut(|item| {
+            if !sync_engine::file_kind(&item.local_path).0 {
+                return false;
+            }
+            let Ok(path) = Path::new(&item.local_path).canonicalize() else {
+                return false;
+            };
+            if !path.is_file() || !seen.insert(path.clone()) || scope.allow_file(&path).is_err() {
+                return false;
+            }
+            item.local_path = path.to_string_lossy().into_owned();
+            true
+        });
+        Ok(records)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn toggle_media_favorite(
+fn open_backup_path(
+    app: AppHandle,
     state: State<'_, AppState>,
-    media_id: i64,
-) -> Result<bool, String> {
+    path: String,
+) -> Result<(), String> {
+    let destination = state.with_db(|conn| Ok(db::get_setting(conn, "destination_folder", "")))?;
+    if path == destination {
+        let path = Path::new(&path);
+        if !path.is_absolute() || path.parent().is_none() {
+            return Err("Choose a dedicated, absolute backup folder first.".into());
+        }
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+        return app
+            .opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<String>)
+            .map_err(|e| e.to_string());
+    }
+    let canonical = Path::new(&path).canonicalize().map_err(|e| e.to_string())?;
+    if !app.asset_protocol_scope().is_allowed(&canonical) {
+        return Err("This file is outside the indexed vault gallery.".into());
+    }
+    app.opener()
+        .reveal_item_in_dir(canonical)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_media_favorite(state: State<'_, AppState>, media_id: i64) -> Result<bool, String> {
     let lock = state.db_conn.lock().map_err(|e| e.to_string())?;
     let conn = lock.as_ref().ok_or("Database not initialized")?;
 
@@ -123,6 +233,7 @@ fn unsync_media_item(
     device_id: String,
     remote_path: String,
 ) -> Result<bool, String> {
+    let _guard = state.backup.try_lock().map_err(|_| backup::BUSY)?;
     let lock = state.db_conn.lock().map_err(|e| e.to_string())?;
     let conn = lock.as_ref().ok_or("Database not initialized")?;
 
@@ -132,6 +243,7 @@ fn unsync_media_item(
 
 #[tauri::command]
 fn clear_sync_history(state: State<'_, AppState>) -> Result<bool, String> {
+    let _guard = state.backup.try_lock().map_err(|_| backup::BUSY)?;
     let lock = state.db_conn.lock().map_err(|e| e.to_string())?;
     let conn = lock.as_ref().ok_or("Database not initialized")?;
 
@@ -140,271 +252,28 @@ fn clear_sync_history(state: State<'_, AppState>) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn scan_device_media(
-    state: State<'_, AppState>,
-    device_id: String,
-    path: Option<String>,
-) -> Result<ScanSummary, String> {
-    let lock = state.db_conn.lock().map_err(|e| e.to_string())?;
-    let conn = lock.as_ref().ok_or("Database not initialized")?;
-
-    let include_videos = db::get_setting(conn, "include_videos", "true") == "true";
-
-    let mut discovered: Vec<DiscoveredMediaFile> = Vec::new();
-
-    if let Some(p) = path {
-        let source_path = PathBuf::from(p);
-        discovered = scan_directory_media(&source_path, include_videos);
-    }
-
-    // If no files found from source path (e.g. simulated or virtual device)
-    if discovered.is_empty() {
-        for i in 1..=24 {
-            let is_video = i % 5 == 0;
-            let size = if is_video { 45_000_000 + i * 2_500_000 } else { 3_500_000 + i * 400_000 };
-            let source_path = format!("/storage/emulated/0/DCIM/Camera/IMG_{:04}.{}", 1000 + i, if is_video { "MP4" } else { "JPG" });
-            let is_synced = db::is_remote_path_or_hash_synced(conn, &device_id, &source_path);
-
-            discovered.push(DiscoveredMediaFile {
-                name: format!("IMG_{:04}.{}", 1000 + i, if is_video { "MP4" } else { "JPG" }),
-                source_path,
-                file_size_bytes: size as u64,
-                created_at: Some(chrono::Utc::now().to_rfc3339()),
-                is_video,
-                is_synced,
-            });
-        }
-    } else {
-        for file in &mut discovered {
-            file.is_synced = db::is_remote_path_or_hash_synced(conn, &device_id, &file.source_path);
-        }
-    }
-
-    let total_discovered = discovered.len();
-    let total_bytes: u64 = discovered.iter().map(|f| f.file_size_bytes).sum();
-    let unsynced_count = discovered.iter().filter(|f| !f.is_synced).count();
-    let unsynced_bytes: u64 = discovered.iter().filter(|f| !f.is_synced).map(|f| f.file_size_bytes).sum();
-
-    Ok(ScanSummary {
-        total_discovered,
-        total_bytes,
-        unsynced_count,
-        unsynced_bytes,
-        files: discovered,
-    })
+async fn scan_device_media(app: AppHandle, device_id: String) -> Result<ScanSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || backup::scan(&app, &device_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn send_desktop_notification(
-    app: AppHandle,
-    title: String,
-    body: String,
-) -> Result<(), String> {
-    let _ = app
-        .notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show();
-    Ok(())
+fn cancel_sync(state: State<'_, AppState>) {
+    state.cancel_backup.store(true, Ordering::Relaxed);
 }
 
 #[tauri::command]
 async fn start_sync(
     app: AppHandle,
-    state: State<'_, AppState>,
     device_id: String,
-    device_name: String,
-    source_path: Option<String>,
-    selected_file_names: Option<Vec<String>>,
-) -> Result<usize, String> {
-    let (dest_dir, date_format, skip_dupes, include_videos, notify_enabled) = {
-        let lock = state.db_conn.lock().map_err(|e| e.to_string())?;
-        let conn = lock.as_ref().ok_or("Database not initialized")?;
-
-        let dest = db::get_setting(conn, "destination_folder", "./SnapHarbor_Backups");
-        let df = db::get_setting(conn, "date_format", "YYYY/MM");
-        let sd = db::get_setting(conn, "skip_duplicates", "true") == "true";
-        let iv = db::get_setting(conn, "include_videos", "true") == "true";
-        let ne = db::get_setting(conn, "enable_notifications", "true") == "true";
-
-        db::register_or_update_device(conn, &device_id, &device_name, None).ok();
-        (dest, df, sd, iv, ne)
-    };
-
-    let dest_path = PathBuf::from(&dest_dir);
-    if let Err(e) = std::fs::create_dir_all(&dest_path) {
-        return Err(format!("Could not create destination directory: {}", e));
-    }
-
-    // Discover items to copy
-    let mut files_to_sync = Vec::new();
-    if let Some(ref sp) = source_path {
-        let p = PathBuf::from(sp);
-        if p.exists() {
-            let all_files = scan_directory_media(&p, include_videos);
-            if let Some(ref selection) = selected_file_names {
-                if !selection.is_empty() {
-                    files_to_sync = all_files.into_iter().filter(|f| selection.contains(&f.name)).collect();
-                } else {
-                    files_to_sync = all_files;
-                }
-            } else {
-                files_to_sync = all_files;
-            }
-        }
-    }
-
-    // If source directory has actual physical files
-    if !files_to_sync.is_empty() {
-        let total_files = files_to_sync.len();
-        let total_bytes: u64 = files_to_sync.iter().map(|f| f.file_size_bytes).sum();
-        let mut copied_bytes: u64 = 0;
-        let mut synced_count = 0;
-
-        for (idx, item) in files_to_sync.iter().enumerate() {
-            let src = PathBuf::from(&item.source_path);
-            let target = generate_destination_path(
-                &dest_path,
-                &device_name,
-                item.created_at.as_deref(),
-                &item.name,
-                &date_format,
-            );
-
-            // Compute hash
-            let file_hash = calculate_file_sha256(&src).unwrap_or_else(|_| format!("hash_{}_{}", item.name, idx));
-
-            // Check deduplication
-            let is_duplicate = {
-                let lock = state.db_conn.lock().map_err(|e| e.to_string())?;
-                let conn = lock.as_ref().ok_or("Database not initialized")?;
-                skip_dupes && db::is_file_synced(conn, &file_hash)
-            };
-
-            if !is_duplicate {
-                if let Ok(bytes) = copy_media_file_safe(&src, &target) {
-                    copied_bytes += bytes;
-                    synced_count += 1;
-
-                    // Record in DB
-                    let lock = state.db_conn.lock().map_err(|e| e.to_string())?;
-                    if let Some(conn) = lock.as_ref() {
-                        let record = NewSyncedMedia {
-                            device_id: device_id.clone(),
-                            remote_object_id: None,
-                            remote_path: Some(item.source_path.clone()),
-                            local_path: target.to_string_lossy().to_string(),
-                            file_size_bytes: bytes as i64,
-                            file_hash_sha256: file_hash,
-                            media_created_at: item.created_at.clone(),
-                        };
-                        db::record_synced_file(conn, &record).ok();
-                    }
-                }
-            } else {
-                copied_bytes += item.file_size_bytes;
-            }
-
-            let percent = (((idx + 1) as f64 / total_files as f64) * 100.0) as u32;
-            let _ = app.emit(
-                "sync://progress",
-                SyncProgressEvent {
-                    current_file: item.name.clone(),
-                    current_index: idx + 1,
-                    total_files,
-                    percent,
-                    bytes_copied: copied_bytes,
-                    total_bytes,
-                    status: format!("Copying {} of {}", idx + 1, total_files),
-                    completed: idx + 1 == total_files,
-                    error: None,
-                },
-            );
-        }
-
-        if notify_enabled {
-            let _ = app
-                .notification()
-                .builder()
-                .title("SnapHarbor Sync Complete")
-                .body(format!("Successfully backed up {} media files to vault.", synced_count))
-                .show();
-        }
-
-        return Ok(synced_count);
-    }
-
-    // Otherwise, simulate live sync for connected virtual/MTP phone
-    let target_names: Vec<String> = if let Some(selection) = selected_file_names {
-        if !selection.is_empty() {
-            selection
-        } else {
-            (1..=16).map(|i| format!("IMG_{:04}.JPG", 2040 + i)).collect()
-        }
-    } else {
-        (1..=16).map(|i| format!("IMG_{:04}.JPG", 2040 + i)).collect()
-    };
-
-    let total_files = target_names.len();
-    let file_unit_size = 32_500_000u64;
-    let total_bytes: u64 = total_files as u64 * file_unit_size;
-    let mut copied_bytes: u64 = 0;
-
-    for (i, file_name) in target_names.iter().enumerate() {
-        tokio_or_std_sleep(120);
-
-        copied_bytes += file_unit_size;
-        let percent = (((i + 1) as f64 / total_files as f64) * 100.0) as u32;
-
-        // Record sync in database
-        {
-            let lock = state.db_conn.lock().map_err(|e| e.to_string())?;
-            if let Some(conn) = lock.as_ref() {
-                let target = dest_path.join("2026").join("08").join(file_name);
-                let record = NewSyncedMedia {
-                    device_id: device_id.clone(),
-                    remote_object_id: None,
-                    remote_path: Some(format!("/DCIM/Camera/{}", file_name)),
-                    local_path: target.to_string_lossy().to_string(),
-                    file_size_bytes: file_unit_size as i64,
-                    file_hash_sha256: format!("sim_hash_{:x}_{}", i, chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)),
-                    media_created_at: Some(chrono::Utc::now().to_rfc3339()),
-                };
-                db::record_synced_file(conn, &record).ok();
-            }
-        }
-
-        let _ = app.emit(
-            "sync://progress",
-            SyncProgressEvent {
-                current_file: file_name.clone(),
-                current_index: i + 1,
-                total_files,
-                percent,
-                bytes_copied: copied_bytes,
-                total_bytes,
-                status: format!("Transferring item {} of {}", i + 1, total_files),
-                completed: i + 1 == total_files,
-                error: None,
-            },
-        );
-    }
-
-    if notify_enabled {
-        let _ = app
-            .notification()
-            .builder()
-            .title("SnapHarbor: Sync Complete")
-            .body(format!("Backed up {} items from {}.", total_files, device_name))
-            .show();
-    }
-
-    Ok(total_files)
-}
-
-fn tokio_or_std_sleep(millis: u64) {
-    std::thread::sleep(std::time::Duration::from_millis(millis));
+    selected_paths: Option<Vec<String>>,
+) -> Result<SyncProgressEvent, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        backup::run(&app, &device_id, selected_paths.as_deref(), false, None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -412,31 +281,49 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             db_conn: Mutex::new(None),
+            backup: Mutex::new(()),
+            device_io: Mutex::new(()),
+            cancel_backup: AtomicBool::new(false),
+            instance: Mutex::new(None),
         })
         .setup(|app| {
             // Setup SQLite Database in app data dir
-            let app_data_dir = app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let _ = std::fs::create_dir_all(&app_data_dir);
-
-            let db_path = app_data_dir.join("autosync.db");
-            let conn = db::init_db(db_path).expect("Failed to initialize SQLite database");
-
-            // Store DB in state
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| PathBuf::from("."));
+            std::fs::create_dir_all(&app_data_dir)?;
+            let instance = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(app_data_dir.join("snapharbor.lock"))?;
+            match instance.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    app.handle().exit(0);
+                    return Ok(());
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
             let state = app.state::<AppState>();
-            *state.db_conn.lock().unwrap() = Some(conn);
+            *state.instance.lock().unwrap() = Some(instance);
+            *state.db_conn.lock().unwrap() = Some(db::init_db(app_data_dir.join("autosync.db"))?);
 
             // Setup System Tray Menu
             let show_item = MenuItem::with_id(app, "show", "Show SnapHarbor", true, None::<&str>)?;
-            let sync_item = MenuItem::with_id(app, "start_sync", "Start 1-Click Sync", true, None::<&str>)?;
+            let sync_item =
+                MenuItem::with_id(app, "start_sync", "Start 1-Click Sync", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit SnapHarbor", true, None::<&str>)?;
 
-            let tray_menu = Menu::with_items(
-                app,
-                &[&show_item, &sync_item, &quit_item],
-            )?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &sync_item, &quit_item])?;
 
-            let _tray = TrayIconBuilder::new()
-                .menu(&tray_menu)
+            let mut tray = TrayIconBuilder::new();
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.menu(&tray_menu)
                 .tooltip("SnapHarbor AutoSync")
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => {
@@ -467,8 +354,14 @@ pub fn run() {
                         }
                     }
                 })
-                .build(app);
-
+                .build(app)?;
+            if std::env::args_os().any(|arg| arg == "--background") {
+                if let Some(window) = app.get_webview_window("main") {
+                    window.hide()?;
+                }
+            }
+            let handle = app.handle().clone();
+            std::thread::spawn(move || backup::watch_devices(handle));
             Ok(())
         })
         .plugin(tauri_plugin_opener::init())
@@ -501,12 +394,13 @@ pub fn run() {
             get_storage_stats,
             get_recent_media,
             get_vault_gallery,
+            open_backup_path,
             toggle_media_favorite,
             scan_device_media,
             clear_sync_history,
             unsync_media_item,
-            send_desktop_notification,
-            start_sync
+            start_sync,
+            cancel_sync
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
